@@ -212,6 +212,35 @@ def filter_panels(folder, size=3072, panel_px=1200):
 
 
 class Filters(unittest.TestCase):
+    def test_duplicate_panel_names_keep_every_rgb_and_filter_panel(self):
+        with tempfile.TemporaryDirectory(prefix='duplicate-panels-') as tmp:
+            folder = Path(tmp)
+            scene = sharp_disk(640)
+            canvas = folder/'luminance.tif'
+            tifffile.imwrite(canvas, np.rint(scene.mean(axis=2)).astype(np.uint16), photometric='minisblack')
+            args = types.SimpleNamespace(canvas=str(canvas), output=str(folder/'cc.tif'), report=str(folder/'cc.json'),
+                                         scale_ratio=1.0, initial=None, workers=4)
+
+            def panel(directory, image):
+                path = folder/directory/'Moon.tif'
+                path.parent.mkdir()
+                tifffile.imwrite(path, image, photometric='rgb' if image.ndim == 3 else 'minisblack')
+                return str(path)
+
+            for mode in ('rgb', 'filters'):
+                with self.subTest(mode=mode):
+                    args.panels = [panel(f'rgb-{i}', scene) for i in range(3)] if mode == 'rgb' else []
+                    if mode == 'filters':
+                        args.red = [panel(f'red-{i}', scene[..., 0]) for i in range(3)]
+                        args.green = [panel('green', scene[..., 1])]
+                        args.blue = [panel('blue', scene[..., 2])]
+                    sources = args.panels or args.red + args.green + args.blue
+                    doc = cp.run(args, log=lambda _: None)
+                    self.assertEqual(len(doc['panels']), len(sources))
+                    self.assertEqual({Path(e['path']).resolve() for e in doc['panels'].values()},
+                                     {Path(path).resolve() for path in sources})
+                    self.assertEqual(doc['summary']['placed'], len(sources))
+
     def test_t_filter_each_filter_placed_and_checked(self):
         with tempfile.TemporaryDirectory(prefix='filters-') as tmp:
             folder = Path(tmp)

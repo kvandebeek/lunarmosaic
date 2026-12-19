@@ -642,8 +642,12 @@ def run(args, log=print):
     for f, path in sources:
         rgb, L, mask, sky, disk = read_panel(path, mono=f is not None)
         name = os.path.splitext(os.path.basename(path))[0]
-        if name in panels:                 # the same file name in two filter folders: keep both, by filter
-            name = f'{f}/{name}'
+        if name in panels:
+            qualified = f'{f or "RGB"}/{name}'
+            name, number = qualified, 2
+            while name in panels:
+                name = f'{qualified} ({number})'
+                number += 1
         b = 16
         valid = np.zeros(L.shape, bool)
         valid[b:-b, b:-b] = True

@@ -6,21 +6,21 @@ Quit, and the packaging changes. `mosaic/app.py` and `mosaic/project.py` were re
 
 Not re-audited: `moon_atlas/`, `mosaic/mosaic_builder.py`, `mosaic/mosaic_stages.py`.
 
-The full test suite passed with every finding below present (`mosaic/tests/run_all.py`: 15 of 15 suites, 139
-unittest tests), so none of them is covered by a test yet.
+At the time of this review, the full test suite passed with every finding below present
+(`mosaic/tests/run_all.py`: 15 of 15 suites, 139 unittest tests).
 
 ## Findings
 
 | ID | Severity | Status | Summary |
 |---|---|---|---|
-| CLAUDE-01 | Medium | Open | Rebuilding the luminance leaves the colour unplaced but shown as built |
-| CLAUDE-02 | Medium | Open | A template can be rescaled long after it was applied, over hand edits |
-| CLAUDE-03 | Low | Open | The template fit skips the saturation block's `chroma_blur_px` on the final path |
-| CLAUDE-04 | Low | Open | Setting the RGB set to `both` while filter sets exist saves a project that cannot be reopened (API only) |
-| CLAUDE-05 | Low | Open | `/api/unbuild` applies half of a request that fails (API only) |
-| CLAUDE-06 | Low | Open | `/api/chain` stores the client's `template` record unchecked (API only) |
-| CLAUDE-07 | Low | Open | Duplicate panel file names in `colour_place.py` can silently lose a panel |
-| CLAUDE-08 | Hygiene | Open | `build/` and `dist/` are tracked in git |
+| CLAUDE-01 | Medium | Fixed | Rebuilding the luminance leaves the colour unplaced but shown as built |
+| CLAUDE-02 | Medium | Fixed | A template can be rescaled long after it was applied, over hand edits |
+| CLAUDE-03 | Low | Fixed | The template fit skips the saturation block's `chroma_blur_px` on the final path |
+| CLAUDE-04 | Low | Fixed | Setting the RGB set to `both` while filter sets exist saves a project that cannot be reopened (API only) |
+| CLAUDE-05 | Low | Fixed | `/api/unbuild` applies half of a request that fails (API only) |
+| CLAUDE-06 | Low | Fixed | `/api/chain` stores the client's `template` record unchecked (API only) |
+| CLAUDE-07 | Low | Fixed | Duplicate panel file names in `colour_place.py` can silently lose a panel |
+| CLAUDE-08 | Hygiene | Fixed | `build/` and `dist/` are tracked in git |
 
 "Reproduced" below means a script ran against the code and showed the behaviour. "By reading" means the code
 path was traced but not run.

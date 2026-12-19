@@ -4,6 +4,8 @@ __pycache__/
 .env
 *.lunarmosaic/
 .venv/
+/build/
+/dist/
 
 # Reference maps, catalogue, and elevation are fetched on demand.
 moon_atlas/data/*
