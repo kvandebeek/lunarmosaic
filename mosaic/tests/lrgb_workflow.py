@@ -684,6 +684,13 @@ class Workflow(unittest.TestCase):
                 image=cv2.imdecode(np.frombuffer(r.read(),np.uint8),cv2.IMREAD_UNCHANGED)
                 self.assertLessEqual(max(image.shape[:2]),96)
                 self.assertEqual(int(np.ptp(image,axis=2).max()),0)
+            self.app.start_render_status('previous-render', 'Preview')
+            status_path = f'api/render-status?id={p["id"]}&rid=previous-render'
+            with request(status_path) as r:
+                self.assertEqual(json.load(r)['status']['state'], 'running')
+            self.app.select(self.root/'Second.lunarmosaic', create=True)
+            with request(status_path) as r:
+                self.assertEqual(json.load(r), {'status': None})
         finally:
             srv.shutdown();srv.server_close();t.join()
 

@@ -27,13 +27,14 @@ const updateRenderStatus = () => {
   if (current.total) $('#canvas-render-progress').value = current.done / current.total;
 };
 function trackRender(label) {
+  const projectId = state.project?.id;
   const rid = `r${Date.now().toString(36)}${crypto.getRandomValues(new Uint32Array(1))[0].toString(36)}`;
   const job = {rid, label, message: `${label}…`, done: 0, total: 0, active: true};
   renderJobs.set(rid, job); updateRenderStatus();
   const pollStatus = async () => {
-    while (job.active) {
+    while (job.active && projectId && state.project?.id === projectId) {
       try {
-        const s = await api(`render-status?id=${encodeURIComponent(state.project?.id || '')}&rid=${encodeURIComponent(rid)}`);
+        const s = await api(`render-status?id=${encodeURIComponent(projectId)}&rid=${encodeURIComponent(rid)}`);
         if (s.status) {
           job.message = s.status.message || job.message;
           job.done = s.status.done || 0; job.total = s.status.total || 0;

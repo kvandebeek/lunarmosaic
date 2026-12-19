@@ -1244,12 +1244,13 @@ class Application:
             elif path == '/api/settings':
                 h.json(self.settings())
             elif path == '/api/render-status':
-                self.require(dict(id=query.get('id', [''])[0]))
+                project_id = query.get('id', [''])[0]
                 rid = query.get('rid', [''])[0]
                 if not re.fullmatch(r'[A-Za-z0-9_-]{6,96}', rid):
                     raise ValueError('Invalid render status id.')
                 with self.lock:
-                    h.json(dict(status=copy.deepcopy(self.render_status.get(rid))))
+                    current = self.project and self.project.data['id'] == project_id
+                    h.json(dict(status=copy.deepcopy(self.render_status.get(rid)) if current else None))
             elif path == '/api/recent':
                 h.json(dict(projects=self.history.summaries() if self.history else [],
                             warning=self.history_error, enabled=self.history is not None))
