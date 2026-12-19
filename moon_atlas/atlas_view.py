@@ -507,6 +507,9 @@ def write_edits(image, e, lock, rev=None):
             reason = d['problem'] if isinstance(d, dict) and 'problem' in d else 'no sidecar'
             raise ValueError(f'cannot read a sidecar for {os.path.basename(image)} ({reason}): '
                              'locate the image again before editing it')
+        existing = d.get('edits', {})
+        if not isinstance(existing, dict) or existing.get('schema') not in (None, EDITS_SCHEMA) or 'knowledge_cards' in existing:
+            raise ValueError('Use the current LunarAtlas app to edit this photo. Its newer edits have been preserved.')
         current = edits_rev(d)
         if rev is not None and rev < current:
             return False, d.get('edits') if isinstance(d.get('edits'), dict) else {}, current
@@ -943,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def static(self, p):
-        if p in ('/favicon.svg', '/lunaratlas.svg'):
+        if p in ('/favicon.ico', '/favicon.svg', '/lunaratlas.svg'):
             self.file(os.path.join(PAGE, 'lunaratlas.svg'), 'image/svg+xml', cache=True)
         elif p in ('/viewer.js', '/boot.js', '/app.js', '/viewer.css', '/theme.css', '/friendly.js', '/exif.js',
                    '/equipment.js', '/settings.js'):

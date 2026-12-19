@@ -401,6 +401,22 @@ async function main() {
   await job('the export', 600000);
   check(fs.existsSync(cfg.export) && fs.statSync(cfg.export).size > 1e6, `the TIFF was written (${path.basename(cfg.export)})`);
 
+  begin('export to LunarAtlas at half size');
+  await until(`!J.el('#atlas-open').disabled`, 'the workspace to finish updating after the file export');
+  await js(`J.click('#atlas-open')`);
+  await until(`J.el('#export-dialog').open && J.el('#export-destination').value === 'atlas' && J.el('#export-path').disabled`,
+              'the LunarAtlas export destination');
+  await until(`J.text('#export-summary').includes('exceeds the LunarAtlas limits') && J.el('#export-run').disabled`,
+              'the receiver limit to block the native export');
+  await js(`J.set('#export-scale', '0.5', true); J.set('#export-layer', 'luminance', true)`);
+  await until(`!J.el('#export-run').disabled && J.text('#export-summary').includes('luminance · 16-bit')`, 'the half-size preview');
+  await js(`J.click('#export-run')`);
+  await until(`!J.el('#export-dialog').open && J.state().then(s => s.job.action === 'Export to LunarAtlas')`, 'the LunarAtlas export');
+  const delivery = await job('the LunarAtlas export', 600000);
+  const handoff = JSON.parse(fs.readFileSync(delivery.result.path + '.handoff.json', 'utf8'));
+  check(delivery.result.status === 'ready' && handoff.export.factor === 0.5 && handoff.layer === 'luminance',
+        'the receiver gets the selected 16-bit TIFF and its handoff record');
+
   begin('close and reopen the project');
   const kept = await snapshot();
   await js(`J.click('#home')`);

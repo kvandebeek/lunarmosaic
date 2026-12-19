@@ -2,6 +2,7 @@
 import copy
 import base64
 import html
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -172,6 +173,77 @@ class StatisticsWorker:
                 pass
             except Exception as e:      # a render needing these statistics computes them itself and reports this
                 self.error = str(e)
+
+
+def atlas_cli():
+    override = os.environ.get('LUNARATLAS_CLI')
+    if override:
+        return str(Path(override).expanduser())
+    if sys.platform == 'darwin':
+        candidates = [Path(base)/'LunarAtlas.app/Contents/MacOS/lunaratlas-cli'
+                      for base in ('/Applications', Path.home()/'Applications')]
+    elif os.name == 'nt':
+        candidates = [Path(os.environ.get('LOCALAPPDATA', Path.home()))/'Programs/LunarAtlas/lunaratlas-cli.exe']
+    else:
+        candidates = [Path.home()/'.local/opt/LunarAtlas/lunaratlas-cli', Path('/opt/LunarAtlas/lunaratlas-cli')]
+    for cli in candidates:
+        if cli.is_file():
+            return str(cli)
+    return shutil.which('lunaratlas-cli') or 'lunaratlas-cli'
+
+
+def atlas_call(cli, *args):
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
+    env.pop('LUNARATLAS_CLI', None)
+    if getattr(sys, 'frozen', False):
+        for key in ('LD_LIBRARY_PATH', 'LIBPATH'):
+            if key + '_ORIG' in env:
+                env[key] = env[key + '_ORIG']
+            else:
+                env.pop(key, None)
+    try:
+        run = subprocess.run([cli, 'receive', *args], capture_output=True, timeout=220 if args else 20,
+                             env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        result = json.loads(run.stdout)
+        if isinstance(result, dict) and result.get('status'):
+            return result
+    except subprocess.TimeoutExpired:
+        raise ValueError('LunarAtlas did not reply in time. Retry to check the same delivery.') from None
+    except (OSError, ValueError):
+        pass
+    raise ValueError('Install LunarAtlas 1.2.1 or later, or set LUNARATLAS_CLI to its lunaratlas-cli executable.')
+
+
+def atlas_capabilities(cli):
+    caps = atlas_call(cli)
+    if (caps.get('protocol') != 1 or caps['status'] != 'supported'
+            or not all(type(caps.get(k)) is int and caps[k] > 0 for k in ('max_side', 'max_pixels'))):
+        raise ValueError('Update LunarAtlas to a version supporting Mosaic handoff 1.')
+    return caps
+
+
+def atlas_times(paths):
+    from atlas_ephem import _name_time
+    times = sorted(t for path in paths if (t := _name_time(str(path))))
+    if not times:
+        return dict(time_source='unknown', capture_utc=None)
+    def utc(t):
+        return t.strftime('%Y-%m-%dT%H:%M:%SZ')
+    # Preserve the range even when there is no single trustworthy observation time.
+    n = len(times)
+    middle = times[(n-1)//2] + (times[n//2] - times[(n-1)//2])/2
+    reliable = n == len(paths) and (times[-1] - times[0]).total_seconds() <= 6*3600
+    return dict(capture_start=utc(times[0]), capture_end=utc(times[-1]),
+                time_source='SharpCap median' if reliable else 'mixed or incomplete',
+                capture_utc=utc(middle) if reliable else None)
+
+
+def digest_file(path):
+    with open(path, 'rb') as f:
+        digest = hashlib.sha256()
+        for block in iter(lambda: f.read(1 << 20), b''):
+            digest.update(block)
+        return digest.hexdigest()
 
 
 class Application:
@@ -368,7 +440,11 @@ class Application:
                 except Exception as e:
                     self.update_job(state='failed', error=str(e))
             self.thread = threading.Thread(target=run, daemon=True)
-            self.thread.start()
+            try:
+                self.thread.start()
+            except RuntimeError as exc:
+                self.job.update(state='failed', error=str(exc))
+                raise ValueError('Could not start the worker. Please retry.') from exc
 
     def cancel_job(self):
         self.cancel.set()
@@ -972,47 +1048,101 @@ class Application:
             p.save()
         return result
 
-    def open_in_lunaratlas(self):
-        """Export the current luminance/composite into the panel source folder and open the bundled atlas viewer.
-
-        The source panels remain untouched.  The exported handoff is deliberately a new TIFF beside the original
-        inputs, so LunarAtlas can keep its edits and annotated export there without coupling the two project files.
-        """
-        p = self.project
-        if not p.stream('luminance').get('mosaic'):
-            raise ValueError('Build luminance before opening LunarAtlas.')
-        paths = [Path(x).resolve() for st in p.feeding('luminance') for x in p.input_paths(st['id'])]
-        if not paths:
-            raise ValueError('No source panels are available for the LunarAtlas handoff.')
+    def open_in_lunaratlas(self, revision, allow_stale=False, fresh=False, options=None):
+        """Freeze the acknowledged edit revision, then send through the installed receiver."""
+        with self.lock:
+            p = self.project
+            if revision != p.data['revision']:
+                raise ValueError('The project changed. Review it and try again.')
+            if not p.stream('luminance').get('mosaic'):
+                raise ValueError('Build luminance before opening LunarAtlas.')
+            colour = p.stream('colour')
+            if colour.get('mosaic') and colour.get('state') in ('failed', 'interrupted') and allow_stale is not True:
+                raise ValueError('Confirm the previous colour placement before sending.')
+            paths = [x for st in p.feeding('luminance') for x in p.input_paths(st['id'])]
+            if not paths:
+                raise ValueError('This project has no luminance inputs.')
+            scene = self.get_scene()
+            doc, layers = copy.deepcopy((p.chain_doc(), p.layers))
+            geometry, layer, factor, canvas, position, padding = self.export_options(p.data['geometry'], layers, options or {})
+            render_options = dict(geometry=geometry, factor=factor, canvas=canvas, position=position, padding=padding)
+            legacy_export = (geometry == p.data['geometry'] and layer == 'composite' and factor == 1
+                             and canvas == 'native' and position == 'centre' and not any(padding.values()))
+            scale = self.project_scale(p)
+            folder = p.folder/'LunarAtlas'
+            stem = re.sub(r'[^A-Za-z0-9._-]+', '-', p.data.get('name') or '').strip('-.')[:90] or 'Moon'
+            prefix = f'{stem}-LunarMosaic-r{revision}-'
+            project_id = p.data.get('id')
+        cli = atlas_cli()
+        caps = atlas_capabilities(cli)
+        _, (w, h), _, _ = scene.canvas_geometry(geometry, factor, canvas, position, padding)
+        if max(w, h) > caps['max_side'] or w*h > caps['max_pixels']:
+            raise ValueError('This mosaic exceeds LunarAtlas limits. Export at a smaller scale.')
+        folder.mkdir(exist_ok=True)
+        if folder.is_symlink():
+            raise ValueError('Choose a project with a local LunarAtlas output folder.')
+        output = None
+        if not fresh:
+            for candidate in sorted(folder.glob(prefix + '*.tif'), reverse=True):
+                try:
+                    record = json.loads(Path(str(candidate)+'.handoff.json').read_text(encoding='utf-8'))
+                    if (not candidate.is_symlink() and isinstance(record, dict) and record.get('project') == project_id
+                            and record.get('schema') == 'lunarmosaic.handoff/1'
+                            and (record.get('width'), record.get('height')) == (w, h)
+                            and record.get('revision') == revision and record.get('file') == candidate.name
+                            and record.get('layer') == layer
+                            and (record.get('export') == render_options or (legacy_export and 'export' not in record))
+                            and record.get('sha256') == digest_file(candidate)):
+                        output = candidate
+                        break
+                except (ValueError, OSError):
+                    continue
+        if output is None:
+            for _ in range(5):
+                output = folder / f'{prefix}{time.time_ns()}-{uuid.uuid4().hex[:8]}.tif'
+                try:
+                    result = scene.export(str(output), doc, geometry, layers, factor, layer, cancelled=self.cancel.is_set,
+                                          canvas=canvas, position=position, padding=padding,
+                                          progress=lambda f: self.update_job(progress=f, title=f'Rendering TIFF · {f:.0%}'))
+                    break
+                except lrgb.ExportExists:
+                    continue
+            else:
+                raise ValueError('Could not reserve a unique name in the LunarAtlas folder.')
+            temp = None
+            try:
+                record = dict(schema='lunarmosaic.handoff/1', project=project_id, revision=revision, layer=layer,
+                              file=output.name, sha256=digest_file(output), width=result['width'], height=result['height'],
+                              export=render_options, arcsec_per_pixel=scale/factor if scale else None, **atlas_times(paths))
+                with tempfile.NamedTemporaryFile('w', dir=folder, delete=False, encoding='utf-8') as f:
+                    temp = Path(f.name)
+                    json.dump(record, f, allow_nan=False)
+                os.replace(temp, str(output)+'.handoff.json')
+            except Exception:
+                output.unlink(missing_ok=True)
+                raise
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
+        if self.cancel.is_set():
+            raise InterruptedError(f'Stopped before delivery. TIFF saved at {output}')
+        pending = getattr(self, '_atlas_pending', {})
+        request = pending.setdefault(str(output), uuid.uuid4().hex)
+        self._atlas_pending = pending
+        self.update_job(title='Sending the TIFF to LunarAtlas', progress=1)
         try:
-            folder = Path(os.path.commonpath([str(x.parent) for x in paths]))
-        except ValueError:
-            folder = p.folder
-        if not folder.is_dir() or folder == Path('/') or not os.access(folder, os.W_OK):
-            folder = p.folder
-        stem = re.sub(r'[^A-Za-z0-9._-]+', '-', p.name).strip('-') or 'Moon'
-        output = folder / f'{stem}-LunarMosaic.tif'
-        n = 2
-        while output.exists():
-            output = folder / f'{stem}-LunarMosaic ({n}).tif'
-            n += 1
-        scene, doc, layers = self.get_scene(), p.chain_doc(), p.layers
-        geometry, layer, factor, canvas, position, padding = self.export_options(p.data['geometry'], layers, {})
-        scene.export(str(output), doc, geometry, layers, factor, layer, cancelled=self.cancel.is_set,
-                     canvas=canvas, position=position, padding=padding)
-        if sys.platform == 'darwin' and shutil.which('open'):
-            # The installed LunarAtlas app owns its runtime and reference data.  `--args` is handled by its
-            # packaged launcher, which forwards --ingest to the already-running instance when necessary.
-            if subprocess.run(['open', '-Ra', 'LunarAtlas'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-                raise ValueError('LunarAtlas.app is not installed. Install the rebuilt LunarAtlas app first.')
-            command = ['open', '-a', 'LunarAtlas', '--args', '--ingest', str(output)]
-            subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-        else:
-            command = script(ROOT/'moon_atlas'/'lunaratlas.py', 'view', output)
-            subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=(os.name != 'nt'))
-        return dict(output=str(output), viewer='LunarAtlas')
+            receipt = atlas_call(cli, str(output), '--request', request)
+        except ValueError as exc:
+            raise ValueError(f'{exc} TIFF saved at {output}') from None
+        pending.pop(str(output), None)
+        status = receipt['status']
+        if (status not in ('ready', 'accepted', 'needs_input') or receipt.get('request') != request
+                or receipt.get('version') != caps.get('version')):
+            reason = receipt.get('error') or 'Check the running LunarAtlas version and retry.'
+            raise ValueError(f'LunarAtlas ({status}): {reason} TIFF saved at {output}')
+        detail = receipt.get('error') or dict(ready='Ready in LunarAtlas', accepted='LunarAtlas is processing the TIFF',
+                                               needs_input='Continue in LunarAtlas')[status]
+        return dict(path=str(output), viewer='LunarAtlas', status=status, request=request, message=f'{detail} · {output}')
 
     def move_previews(self, old, new):
         """When rotation or mirror change, each preview keeps its size and follows its centre (plan §4.2)."""
@@ -1262,6 +1392,7 @@ class Application:
                     layers, doc = p.layers, p.chain_doc()
                     geometry, layer, factor, canvas, position, padding = self.export_options(p.data['geometry'], layers, options)
                     scene = self.get_scene()
+                caps = atlas_capabilities(atlas_cli()) if query.get('destination') == ['atlas'] else None
                 rgb, info = scene.preview(doc, geometry, layers, layer, canvas=canvas, position=position, padding=padding)
                 _, (w, height), _, _ = scene.canvas_geometry(geometry, factor, canvas, position, padding)
                 _, png = cv2.imencode('.png', np.round(rgb[..., ::-1]*255).astype(np.uint8))
@@ -1270,6 +1401,7 @@ class Application:
                             # what a ratio canvas places: the fitted lunar disk, or the mosaic when no limb was found
                             moon_placed=None if lrgb.CANVAS_PRESETS[canvas] == (0, 0) else 'disk' if scene.disk() else 'mosaic',
                             jpeg_max_side=lrgb.JPEG_MAX_SIDE, jpeg_max_pixels=lrgb.JPEG_MAX_PIXELS,
+                            atlas_fits=None if caps is None else max(w, height) <= caps['max_side'] and w*height <= caps['max_pixels'],
                             composition=layer if layer != 'composite' else 'LRGB' if layers['l_visible'] and layers['rgb_visible'] and scene.match is not None else 'luminance' if layers['l_visible'] else 'colour',
                             preview='data:image/png;base64,'+base64.b64encode(png).decode('ascii')))
             elif path == '/api/preview':
@@ -1511,8 +1643,10 @@ class Application:
                         self.start('Check alignment', self.check_alignment)
                     elif path == '/api/north-up':
                         self.start('Find lunar north', self.north_up)
-                    elif path == '/api/atlas':
-                        self.start('Open in LunarAtlas', self.open_in_lunaratlas)
+                    elif path == '/api/atlas' or (path == '/api/export' and o.get('destination') == 'atlas'):
+                        self.start('Export to LunarAtlas', lambda: self.open_in_lunaratlas(
+                            o.get('revision'), o.get('allow_stale'), o.get('fresh') is True,
+                            o if path == '/api/export' else None))
                     elif path == '/api/manual':
                         self.idle()
                         if not p.stream('luminance').get('mosaic'):
@@ -1575,6 +1709,8 @@ class Application:
                     elif path == '/api/cancel':
                         self.cancel_job()
                     elif path == '/api/export':
+                        if o.get('destination', 'file') != 'file':
+                            raise ValueError('Choose an image file or LunarAtlas as the export destination.')
                         scene, doc, layers = self.get_scene(), p.chain_doc(), p.layers
                         geometry, layer, factor, canvas, position, padding = self.export_options(p.data['geometry'], layers, o)
                         output = mc.require_absolute_path(o['output'], 'output file')

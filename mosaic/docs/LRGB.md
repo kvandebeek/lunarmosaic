@@ -67,12 +67,12 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    the orientation from the limb or, for a close-up, from terrain and the panels' capture time, with LunarAtlas's
    bundled reference maps. The `resolution` view tints each region by the luminance set that supplied it, with a
    legend of tiers, scales and shares of the disk.
-   After building, **Open in LunarAtlas** writes a new TIFF beside the original luminance panels (or in the project
-   folder when the sources have no common folder) and opens the bundled LunarAtlas viewer. LunarAtlas keeps its
-   annotation sidecar and annotated exports beside that handoff image; source panels and the LunarMosaic project
-   remain unchanged. Existing handoff files are never replaced.
 8. **Export** a 16-bit TIFF or PNG, or an 8-bit JPEG (quality 92), at native, half or quarter size; the combined
-   image or one layer on the same canvas. Every block runs at full resolution. The chain can be saved as a file —
+   image or one layer on the same canvas. Choose **LunarAtlas** as the destination, or use **Export to LunarAtlas**
+   in the toolbar, to send a 16-bit TIFF to the installed LunarAtlas. You can preview the image and pick a size
+   within the receiver's limits. The TIFF and its handoff record stay in the project's `LunarAtlas` folder.
+   Sending the same saved revision with the same options reopens its TIFF and annotations. Choose **Start a fresh
+   copy** to start a separate annotated image. Every block runs at full resolution. The chain can be saved as a file —
    for another project, or for `lunar_finish.py --chain` — and loaded into a project, which keeps its own
    previews.
 9. **Templates.** In the workspace, **Save the blocks below as a template** keeps the luminance, colour and final

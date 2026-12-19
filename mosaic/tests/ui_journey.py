@@ -19,12 +19,14 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
 import tifffile
 
 from app import Application, start_server
+from atlas_handoff import respond
 from mixed_checks import noisy, sharp_disk
 from synthetic import cut_panels
 
@@ -91,8 +93,15 @@ class Journey(unittest.TestCase):
                            colour=str(root/'colour'), counts=counts, export=str(root/'out'/'Moon-LRGB.tif'),
                            chain_file=str(root/'imported.chain.json'),
                            canvas_projects=[str(root/f'Canvas {n}.lunarmosaic') for n in ('A', 'B')])
-                done = subprocess.run([node, str(HERE/'ui_journey.js'), port, srv.url(secret=True), json.dumps(cfg)],
-                                      capture_output=True, text=True, timeout=1800)
+                def atlas_reply(cli, *args):
+                    result = respond(cli, *args)
+                    if not args:
+                        result['max_side'] = 1200
+                    return result
+
+                with patch('app.atlas_call', side_effect=atlas_reply):
+                    done = subprocess.run([node, str(HERE/'ui_journey.js'), port, srv.url(secret=True), json.dumps(cfg)],
+                                          capture_output=True, text=True, timeout=1800)
                 print(done.stdout)
                 self.assertEqual(done.returncode, 0, done.stdout[-8000:] + done.stderr[-4000:])
                 self.assertIn('PASS journey', done.stdout)

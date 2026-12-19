@@ -539,7 +539,7 @@ function renderBuild(p, job, busy) {
   $('#job-progress').classList.toggle('cancelled', job.state === 'cancelled');
   $('#job-log').textContent = (job.log || []).join('\n');
   $('#cancel-job').hidden = !busy;
-  $('#job-result').textContent = job.error || job.result?.path || (job.state === 'done' && job.result && typeof job.result === 'object'
+  $('#job-result').textContent = job.error || job.result?.message || job.result?.path || (job.state === 'done' && job.result && typeof job.result === 'object'
     ? Object.entries(job.result).filter(([k]) => ['L', 'RGB'].includes(k)).map(([k, v]) => `${k}: ${v}`).join(' · ') : '');
   $('#go-edit').disabled = !ls.mosaic;
 }
@@ -833,6 +833,7 @@ async function poll() {
     if (page === 'edit' && now && (was?.id !== now.id || was?.revision !== now.revision)) { scheduleRefresh(); loadAnalysis(); }
     if (old.job.state === 'running' && state.job.state !== 'running') {
       if (state.job.error) message(state.job.error);
+      else if (state.job.result?.message) message(state.job.result.message);
       // bugs.md bug 33: the export used to only report failure; a finished one now says where the file went
       else if (state.job.state === 'done' && state.job.action === 'Export image' && state.job.result?.path) message(`Exported to ${state.job.result.path}.`);
       if (page === 'edit') refreshPreview(false);
@@ -925,9 +926,6 @@ function wire() {
   $('#match').onclick = () => action('match');
   $('#check-match').onclick = () => action('check-match');
   $('#north-up').onclick = () => { fitted = true; action('north-up'); };
-  $('#atlas-open').onclick = async () => {
-    if (await action('atlas')) message('Opening LunarAtlas…');
-  };
   $('#match-chip').onclick = openPlacement;
   $('#match-popover-close').onclick = () => { $('#match-popover').hidden = true; $('#match-chip').setAttribute('aria-expanded', 'false'); $('#match-chip').focus(); };
   $('#show-error-map').onclick = () => { $('[data-view="errors"]').click(); $('#match-popover-close').click(); };
@@ -962,10 +960,13 @@ function wire() {
   window.onresize = () => { if (fitted) fit(); else positionImage(); };
   // export, with the chain as a file
   $('#export-path-browse').onclick = () => browse('save', $('#export-path'), $('#export-path').value.split(/[\\/]/).pop());
-  $('#export-open').onclick = async () => {
+  const openExport = async (destination, fresh = false) => {
     try {
-      await chainSave.flush().catch(() => {}); await queue;
-      const p = state.project, hasColour = !!p.match;
+      const id = state.project?.id;
+      await chainSave.flush(); await queue;
+      const p = state.project;
+      if (!p || chainSave.busy || chainSave.failed || p.id !== id) throw new Error('Wait for the project to finish saving.');
+      const hasColour = !!p.match;
       // BUGS.md bug 26: stamp the default name with the panels' own capture time, the way LunarAtlas reads it
       const STAMP = /\d{4}-\d{2}-\d{2}-\d{4}_\d/;
       const stamps = p.sets.filter(x => x.stream !== 'colour').flatMap(x => x.inputs)
@@ -977,29 +978,39 @@ function wire() {
       $('#export-coverage-row').hidden = !hasColour;
       $('#export-layer-row').hidden = !hasColour;
       $('#export-coverage').value = p.geometry.coverage;
-      $('#export-layer').value = hasColour ? $('#export-layer').value : 'luminance';
+      $('#export-layer').value = hasColour ? (destination === 'atlas' ? 'composite' : $('#export-layer').value) : 'luminance';
       $('#export-layer option[value=colour]').disabled = !hasColour;
       // bugs-codex.md CODEX-04: exporting the previous colour after a failed re-placement needs an explicit yes
       $('#export-stale-row').hidden = !colourStale;
       $('#export-stale-ack').checked = false;
-      $('#export-replace-row').hidden = true;
+      $('#export-destination').value = destination;
+      $('#export-atlas-fresh').checked = fresh;
+      showExportDestination();
       $('#export-dialog').showModal(); exportPreview();
     } catch (e) { message(e.message); }
   };
+  $('#export-open').onclick = () => openExport('file');
+  $('#atlas-open').onclick = event => openExport('atlas', event.shiftKey);
+  $('#export-destination').onchange = () => { showExportDestination(); exportPreview(); };
   $('#format').onchange = () => { $('#export-path').value = $('#export-path').value.replace(/\.[^./\\]+$/, '.' + $('#format').value); exportPreview(); };
   for (const sel of ['#export-scale', '#export-layer', '#export-coverage', '#export-canvas', '#export-position', '#export-pad-left', '#export-pad-right', '#export-pad-top', '#export-pad-bottom']) $(sel).onchange = exportPreview;
   $('#export-stale-ack').onchange = () => exportPreview();
   $('#export-run').onclick = async () => {
+    const options = exportOptions(), id = state.project.id;
+    const atlas = options.destination === 'atlas';
     if (!$('#export-stale-row').hidden && !$('#export-stale-ack').checked) { message('Acknowledge the stale colour placement first, or cancel the export.'); return; }
     // bugs.md bug 33: an export used to jump to the Build page; its progress now stays in the workspace it was asked from
     const fromPage = page;
     // an existing file is replaced only after a yes in the dialog itself: the server refuses first, with
     // `exists`, and the row below asks (a native confirm() would stack behind this dialog, CODEX-02)
-    const overwrite = !$('#export-replace-row').hidden && $('#export-replace').checked;
-    if (!$('#export-replace-row').hidden && !overwrite) { message('Tick “replace it”, or choose another file name.'); return; }
+    const overwrite = !atlas && !$('#export-replace-row').hidden && $('#export-replace').checked;
+    if (!atlas && !$('#export-replace-row').hidden && !overwrite) { message('Tick “replace it”, or choose another file name.'); return; }
     try {
-      await chainSave.flush().catch(() => {}); await queue;
-      state = await api('export', payload({output: $('#export-path').value, overwrite, factor: Number($('#export-scale').value), layer: $('#export-layer').value, coverage: $('#export-coverage').value, canvas: $('#export-canvas').value, position: $('#export-position').value, padding: exportPadding()}));
+      await chainSave.flush(); await queue;
+      if (chainSave.busy || chainSave.failed || state.project?.id !== id) throw new Error('Wait for the project to finish saving.');
+      state = await api('export', payload({...options, id, ...(atlas ? {
+        revision: state.project.revision, allow_stale: $('#export-stale-ack').checked, fresh: $('#export-atlas-fresh').checked,
+      } : {output: $('#export-path').value, overwrite})}));
       render();
     } catch (e) {
       if (e.exists) { $('#export-replace-text').textContent = `${e.message} Replace it.`; $('#export-replace').checked = false; $('#export-replace-row').hidden = false; }
@@ -1073,24 +1084,37 @@ function wire() {
 
 function clearPoints() { points.L = []; points.RGB = []; $$('.point-dot').forEach(el => el.remove()); $('#point-count').textContent = 'Choose point 1 in luminance.'; }
 
-function exportPadding() {
-  return Object.fromEntries(['left', 'right', 'top', 'bottom'].map(side => [side, $(`#export-pad-${side}`).value]));
+function showExportDestination() {
+  const atlas = $('#export-destination').value === 'atlas';
+  $('#export-path-row').hidden = $('#export-format-row').hidden = $('#export-metadata').hidden = atlas;
+  $('#export-path').disabled = atlas;
+  $('#export-atlas-row').hidden = !atlas;
+  $('#export-replace-row').hidden = true;
+  $('#export-run').textContent = atlas ? 'Send to LunarAtlas ↗' : 'Export image ↗';
+}
+
+function exportOptions() {
+  const padding = Object.fromEntries(['left', 'right', 'top', 'bottom'].map(side => [side, $(`#export-pad-${side}`).value]));
+  return {destination: $('#export-destination').value, layer: $('#export-layer').value,
+    factor: Number($('#export-scale').value), coverage: $('#export-coverage').value, canvas: $('#export-canvas').value,
+    position: $('#export-position').value, padding};
 }
 
 async function exportPreview() {
   if (!$('#export-dialog').open) return;
   const ticket = ++exportVersion; $('#export-run').disabled = true; $('#export-summary').textContent = 'Preparing preview…'; $('#export-preview').hidden = true;
-  const padding = exportPadding();
-  const q = new URLSearchParams({id: state.project.id, coverage: $('#export-coverage').value, factor: $('#export-scale').value, layer: $('#export-layer').value, canvas: $('#export-canvas').value, position: $('#export-position').value, pad_left: padding.left, pad_right: padding.right, pad_top: padding.top, pad_bottom: padding.bottom});
+  const {padding, ...options} = exportOptions();
+  const q = new URLSearchParams({id: state.project.id, ...options, pad_left: padding.left, pad_right: padding.right, pad_top: padding.top, pad_bottom: padding.bottom});
   try {
     const info = await api('export-preview?' + q); if (ticket !== exportVersion) return;
     $('#export-preview').src = info.preview; $('#export-preview').hidden = false;
-    const format = $('#format').value;
+    const format = options.destination === 'atlas' ? 'tif' : $('#format').value;
     const jpegOK = format !== 'jpg' || (info.width * info.height <= info.jpeg_max_pixels && Math.max(info.width, info.height) <= info.jpeg_max_side);
     const north = state.project.orientation && Math.abs(state.project.geometry.rotation - state.project.orientation.rotation) < .001 && state.project.geometry.mirror === state.project.orientation.mirror;
     $('#export-summary').textContent = `${info.width.toLocaleString('en-US')} × ${info.height.toLocaleString('en-US')} px · ${info.composition} · ${format === 'jpg' ? '8' : '16'}-bit · ${north ? 'lunar north up' : 'current editable orientation'} · ${info.missing_colour.toFixed(1)} % of the luminance without colour. ${format === 'tif' ? `About ${fileSize(info.raw_bytes)} uncompressed.` : 'The compressed size depends on the image.'} ${info.moon_placed === 'mosaic' ? 'No clear lunar limb was found, so the mosaic itself is placed, not the whole disk. ' : ''}The preview approximates sharpening; judge detail in a preview at 1:1.${jpegOK ? '' : ' Too large for JPEG: choose TIFF or PNG, or a smaller size.'}`;
     const staleBlocked = !$('#export-stale-row').hidden && !$('#export-stale-ack').checked;
-    $('#export-run').disabled = !jpegOK || staleBlocked;
+    if (info.atlas_fits === false) $('#export-summary').textContent += ' This export exceeds the LunarAtlas limits. Choose a smaller size or canvas.';
+    $('#export-run').disabled = !jpegOK || staleBlocked || info.atlas_fits === false;
   } catch (e) { if (ticket === exportVersion) $('#export-summary').textContent = e.message; }
 }
 

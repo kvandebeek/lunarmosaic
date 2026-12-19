@@ -837,10 +837,16 @@ class Scene:
             except FileExistsError:
                 raise ExportExists(f'{output.name} already exists.') from None
             except OSError as e:
-                if not overwrite and e.errno in (errno.EPERM, errno.EXDEV, errno.ENOSYS, errno.EACCES):
-                    if output.exists():
+                if not overwrite and e.errno in (errno.EPERM, errno.EXDEV, errno.ENOSYS, errno.EACCES, getattr(errno, 'ENOTSUP', -1), getattr(errno, 'EOPNOTSUPP', -1)):
+                    try:
+                        os.close(os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+                    except FileExistsError:
                         raise ExportExists(f'{output.name} already exists.') from None
-                    os.replace(temp, output)
+                    try:
+                        os.replace(temp, output)
+                    except OSError:
+                        output.unlink(missing_ok=True)
+                        raise
                 else:
                     raise
             return dict(path=str(output), width=w, height=h, bit_depth=8 if suffix in ('.jpg', '.jpeg') else 16)
