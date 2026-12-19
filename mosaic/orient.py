@@ -8,7 +8,7 @@ import tempfile
 import cv2
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT/'moon_atlas'))
 from atlas_geo import NoUsableLimb, locate, north_up_matrix
 from atlas_ephem import capture_time
@@ -23,7 +23,7 @@ def solve(project, log=print):
     source = Image(project.path(s['mosaic']))
     rgb, spacing = source.preview(1800)
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    times = [t for x in project.sets_of('luminance') for p in project.input_paths(x['id'])
+    times = [t for x in project.feeding('luminance') for p in project.input_paths(x['id'])
              if (t := capture_time(p)) is not None]
     ordered = sorted(times)
     gaps = [(b-a).total_seconds() for a, b in zip(ordered, ordered[1:])]
@@ -48,8 +48,10 @@ def solve(project, log=print):
         if s.get('canvas_arcsec_px'):
             optics = dict(focal_mm=1000.0, pixel_um=s['canvas_arcsec_px'] * 1000.0 / 206.265)
         else:
-            scales = [x.get('canvas_arcsec_px') for x in project.sets_of('luminance') if x.get('canvas_arcsec_px')]
-            optics = dict(focal_mm=1000.0, pixel_um=min(scales) * 1000.0 / 206.265) if scales else project.set('L')['optics']
+            sets = project.feeding('luminance')
+            scales = [x.get('canvas_arcsec_px') for x in sets if x.get('canvas_arcsec_px')]
+            optics = (dict(focal_mm=1000.0, pixel_um=min(scales) * 1000.0 / 206.265) if scales else
+                      next((x['optics'] for x in sets if x['inputs'] and x.get('optics')), {}))
         prior = None
         if optics.get('pixel_um') and optics.get('focal_mm'):
             prior = dict(focal_mm=optics['focal_mm']*optics.get('barlow', 1),

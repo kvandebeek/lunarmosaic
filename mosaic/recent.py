@@ -47,8 +47,9 @@ class RecentProjects:
                     streams = {k: v for k, v in p.items() if k in ('luminance', 'colour') and isinstance(v, dict)}
                     by_id = {s['id']: s for s in sets}
                     lum = [s for s in sets if s.get('stream') == 'luminance']
+                    colour = [s for s in sets if s.get('stream') in ('colour', 'both')]     # the RGB set or R, G, B filters
                     sets = {'L': dict(by_id['L'], **streams.get('luminance', {}), inputs=[x for s in lum for x in s['inputs']]),
-                            'RGB': dict(by_id['RGB'], **streams.get('colour', {}))}
+                            'RGB': dict(by_id['RGB'], **streams.get('colour', {}), inputs=[x for s in colour for x in s['inputs']])}
                     p['match'] = (p.get('colour') or {}).get('placement') or (p.get('colour') or {}).get('legacy_match')
                 item.update(name=str(p['name']), available=True,
                             panels={k:len(sets[k]['inputs']) for k in ('L', 'RGB')})

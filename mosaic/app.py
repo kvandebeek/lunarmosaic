@@ -28,16 +28,29 @@ import measurements as ms
 from project import Project, STREAMS, CANVAS_CAP_MPX, clean_optics, luminance_scales
 import project as projects
 import lrgb
+import templates
 from lrgb import Image, Scene, manual_match
 from colour_place import K_matrix
 from alignment import measure
 from recent import RecentProjects
 import mosaic_common as mc
 
-ROOT = Path(__file__).resolve().parent.parent
+# Packaged, every module sits flat in the bundle's own folder and the data files under it (see the spec).
+ROOT = Path(sys._MEIPASS) if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'moon_atlas'))
 from atlas_view import start_server
 from atlas_paths import file_lock
+
+def script(path, *args):
+    """The command that runs one of the tool scripts as a child process, unbuffered. Packaged, there is no Python
+    and no .py file: the app's own executable runs the bundled module (packaging/launcher.py)."""
+    if getattr(sys, 'frozen', False):
+        return [sys.executable, '--script', Path(path).stem, *map(str, args)]
+    return [sys.executable, '-u', str(path), *map(str, args)]
+
+
+MONO_IN_RGB = 'Mono panel; use the luminance set, or switch the colour to R, G and B filter sets.'
+
 
 def friendly_error(e):
     """A sentence for the user from an exception caught at the API boundary (muse-bugs.md MUSE-03): a
@@ -82,7 +95,7 @@ def choose_path(kind, start='', name=''):
             # a 'save' start is usually a not-yet-existing file; its parent folder is the useful default then
             location = start_path if start_path.exists() else start_path.parent if kind == 'save' else None
             if location is not None and location.exists():
-                default = f' default location (POSIX file {json.dumps(str(location))})'
+                default = f' default location (POSIX file {json.dumps(str(location), ensure_ascii=False)})'
         except (OSError, ValueError):
             pass
     if kind == 'folder':
@@ -90,7 +103,7 @@ def choose_path(kind, start='', name=''):
     elif kind == 'file':
         script = f'POSIX path of (choose file{default})'
     else:
-        script = f'POSIX path of (choose file name{default} default name {json.dumps(name or "Untitled")})'
+        script = f'POSIX path of (choose file name{default} default name {json.dumps(name or "Untitled", ensure_ascii=False)})'
     try:
         out = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired):
@@ -162,7 +175,7 @@ class StatisticsWorker:
 
 
 class Application:
-    def __init__(self, history_path=None):
+    def __init__(self, history_path=None, home=None):
         self.lock = threading.RLock()
         self.worker = StatisticsWorker()
         self.project = None
@@ -177,9 +190,12 @@ class Application:
         self.render_status = {}
         self.history = RecentProjects(history_path) if history_path else None
         self.history_error = None
+        # templates and the default project folder (templates.py); None in the tests and the one-shot commands
+        self.store = templates.Store(home) if home else None
         self.echo = None                      # called with each log line (lunarmosaic.py prints them)
         self.last_request = time.monotonic()
         self.session_idle_seconds = 90
+        self.active_uploads = {}
 
     def touch_request(self):
         with self.lock:
@@ -190,7 +206,7 @@ class Application:
         with self.lock:
             if not self.project or time.monotonic() - self.last_request < self.session_idle_seconds:
                 return False
-            if self.job.get('state') == 'running':
+            if self.job.get('state') == 'running' or self.active_uploads.get(self.project):
                 return False
             if self.lease:
                 self.lease.__exit__(None, None, None)
@@ -208,9 +224,10 @@ class Application:
             self.lease.__exit__(None, None, None)
             self.lease = None
 
-    def select(self, folder, create=False, name='Untitled Moon'):
+    def select(self, folder, create=False, name='Untitled Moon', template=None):
         with self.lock:
             self.idle()
+            chosen = self.need_store().load(template) if create and template else None     # before a folder is made
             path = Path(folder).expanduser().resolve()
             if path.name == 'project.json':
                 path = path.parent
@@ -244,6 +261,9 @@ class Application:
                     self.build_facts(p, name)
             self.cancel.clear()
             self.job = dict(state='idle')
+            if chosen:
+                self.apply_template(chosen)
+                p.save()
             if self.history:
                 try:
                     self.history.path.parent.mkdir(parents=True, exist_ok=True)
@@ -262,7 +282,7 @@ class Application:
     def build_facts(project, name):
         s = project.stream(name)
         layout = project.path(str(Path(s['mosaic']).with_suffix(''))+'_layout.json')
-        panels = sum(len(x['inputs']) for x in project.sets_of(name))
+        panels = sum(len(x['inputs']) for x in project.feeding(name))
         facts = dict(placed=1, contributing=1, not_placed=[]) if panels == 1 else None
         if layout.is_file():
             try:
@@ -359,22 +379,30 @@ class Application:
                 else:
                     self.process.send_signal(signal.SIGINT)
 
-    def inputs(self, key, paths, optics=None, allow_partial=False):
-        self.idle()
+    def input_set(self, key):
+        """The panel set, after checking that it can accept inputs in the project's current mode."""
         try:
             s = self.project.set(key)
         except KeyError:
             raise ValueError('Unknown panel set.') from None
+        if self.project.stream_of(key).get('mosaic') or (
+                s['stream'] == 'both' and self.project.stream('luminance').get('mosaic')):
+            raise ValueError('This set is already built. Choose “Change panels or optics…” on it first.')
+        if key == 'RGB' and self.project.filters():
+            raise ValueError('Switch to RGB colour before adding panels to the RGB set.')
+        if s['stream'] == 'luminance' and self.project.set('RGB')['stream'] == 'both':
+            raise ValueError('The colour set feeds both streams, so there are no luminance panels. Let it feed colour only first.')
+        return s
+
+    def inputs(self, key, paths, optics=None, allow_partial=False):
+        self.idle()
+        s = self.input_set(key)
         if not isinstance(paths, list) or not paths or any(not isinstance(x, str) or not x.strip() for x in paths):
             raise ValueError('Choose one or more source folders or files.')
         paths = [mc.strip_pasted_path(x) for x in paths]
         if optics is not None and not isinstance(optics, dict):
             raise ValueError('Invalid optics values.')
         stream = self.project.stream_of(key)
-        if stream.get('mosaic'):
-            raise ValueError('This set is already built. Create a new project to replace its panels.')
-        if s['stream'] == 'luminance' and self.project.set('RGB')['stream'] == 'both':
-            raise ValueError('The colour set feeds both streams, so there are no luminance panels. Let it feed colour only first.')
         paths = [str(self.project.path(x)) if not Path(x).is_absolute() and Path(x).parts[0] == 'sources' else x for x in paths]
         files = mc.find_images(paths, recursive=True)
         if not files:
@@ -384,8 +412,8 @@ class Application:
         for file in files:
             try:
                 w, h, channels, dtype = header_size(file)
-                if channels < 3 and s['stream'] in ('colour', 'both'):
-                    raise ValueError('Mono panel; use the luminance set.')
+                if channels < 3 and s['stream'] in ('colour', 'both') and not s.get('filter'):
+                    raise ValueError(MONO_IN_RGB)
                 valid.append(file); sizes.append((w, h)); depths.append(str(dtype))
             except (ValueError, OSError, cv2.error) as e:
                 if not allow_partial:
@@ -404,7 +432,9 @@ class Application:
                               min_height=min(v[1] for v in sizes), max_height=max(v[1] for v in sizes),
                               depths=sorted(set(depths))))
         s.pop('scale_estimate', None)                 # other panels: an estimate made on the old ones no longer holds
-        stream.update(state='ready', error=None)
+        stream.update(state='empty' if s.get('filter') else 'ready', error=None)
+        if s.get('filter'):
+            self.project.refresh_state('colour')      # ready once all three filters have panels
         if s['stream'] == 'both':
             self.project.stream('luminance').update(state='ready', error=None)
         self.project.save()
@@ -427,7 +457,7 @@ class Application:
                 continue
             if name == 'colour':
                 # phase 6: no colour mosaic — the panels are placed one by one onto the luminance mosaic
-                if p.input_paths('RGB'):
+                if p.has_colour():
                     if not p.stream('luminance').get('mosaic'):
                         with self.lock:
                             s.update(state='failed', error='Build the luminance mosaic first: colour is placed onto it.')
@@ -444,8 +474,11 @@ class Application:
             if not paths:
                 continue
             with self.lock:
-                if name == 'luminance' and canvas:
-                    s.update({k: canvas[k] for k in ('canvas_scale', 'max_canvas_mpx') if k in canvas})
+                options = canvas or {}
+                s['canvas_scale'] = options.get('canvas_scale', 1) if len(paths) > 1 else 1
+                s.pop('max_canvas_mpx', None)
+                if len(paths) > 1 and 'max_canvas_mpx' in options:
+                    s['max_canvas_mpx'] = options['max_canvas_mpx']
                 s.update(state='building', error=None, started=time.time(), last_stage=1)
                 p.save()
             self.update_job(set=key, progress=0, stage=0, title='Checking panels')
@@ -469,10 +502,12 @@ class Application:
                         target.flush()
                     finally:
                         del target
+                    for suffix in ('_labels.png', '_layout.json', '_sets.json'):
+                        output.with_name(key + suffix).unlink(missing_ok=True)
                     os.replace(temp, output)
                 else:
-                    command = [sys.executable, '-u', str(ROOT/'mosaic'/'mosaic_builder.py'), *paths,
-                               '-o', str(output), '--no-preview', '--no-display-tif', '--no-north-up']
+                    command = script(ROOT/'mosaic'/'mosaic_builder.py', *paths,
+                               '-o', str(output), '--no-preview', '--no-display-tif', '--no-north-up')
                     if name == 'luminance':
                         command += self.luminance_options(p, s)
                     proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -517,6 +552,7 @@ class Application:
                         report = output.with_name(f'{key}_sets.json')
                         s['sets_report'] = f'derived/{report.name}' if report.is_file() else None
                         s['canvas_arcsec_px'] = self.canvas_arcsec_px(p, s)
+                        self.fit_pending_template(p)
                     self.build_facts(p, name)
                     p.match = None
                     p.data['geometry']['coverage'] = 'full'
@@ -598,9 +634,15 @@ class Application:
             self.start('Estimate set scales', self.estimate_scales)
             return
         self.idle()
+        if op == 'colour-mode':
+            # the colour from one RGB set, or from three mono sets shot through R, G and B filters
+            p.set_colour_mode(o.get('mode'))
+            self.scene = None
+            p.save()
+            return
         if op == 'create':
             if data.get('stream', 'luminance') == 'luminance' and p.stream('luminance').get('mosaic'):
-                raise ValueError('This set is already built. Create a new project to replace its panels.')
+                raise ValueError('This set is already built. Choose “Change panels or optics…” on it first.')
             key = p.add_set(data.get('stream', 'luminance'), data.get('label'))
             if data.get('optics'):
                 p.set(key)['optics'] = clean_optics(data['optics'])
@@ -612,26 +654,32 @@ class Application:
             except KeyError:
                 raise ValueError('Unknown panel set.') from None
             if op == 'update':
-                if 'label' in data:
-                    s['label'] = str(data['label'])[:120]
-                if 'stream' in data and data['stream'] != s['stream']:
-                    # D9: the colour set may feed both streams — one colour mosaic, nothing else
-                    if s['id'] != 'RGB' or data['stream'] not in ('colour', 'both'):
+                stream = data.get('stream', s['stream'])
+                if stream != s['stream']:
+                    # The RGB set may feed both streams only when it holds all the project's panels.
+                    if s['id'] != 'RGB' or stream not in ('colour', 'both'):
                         raise ValueError('Only the colour set can feed both streams.')
                     if any(p.stream(n).get('mosaic') for n in STREAMS):
                         raise ValueError('Change what the colour set feeds before building.')
-                    if data['stream'] == 'both' and any(x['inputs'] for x in p.sets_of('luminance')):
+                    if stream == 'both' and p.filters():
+                        raise ValueError('Switch to RGB colour before letting its set feed both streams.')
+                    if stream == 'both' and any(x['inputs'] for x in p.sets_of('luminance')):
                         raise ValueError('A colour set feeds both streams only when there are no luminance panels.')
-                    s['stream'] = data['stream']
+                if 'optics' in data:
+                    if p.stream_of(s['id']).get('mosaic') or (stream == 'both' and p.stream('luminance').get('mosaic')):
+                        raise ValueError('This set is already built. Choose “Change panels or optics…” on it first.')
+                    optics = clean_optics(data['optics'])
+                if 'label' in data:
+                    s['label'] = str(data['label'])[:120]
+                if stream != s['stream']:
+                    s['stream'] = stream
                     p.refresh_state('luminance')
                 if 'optics' in data:
-                    if p.stream_of(s['id']).get('mosaic'):
-                        raise ValueError('This set is already built. Create a new project to change its optics.')
-                    s['optics'] = clean_optics(data['optics'])
+                    s['optics'] = optics
                     s.pop('scale_estimate', None)
             elif op == 'delete':
-                if s['id'] in ('L', 'RGB'):
-                    raise ValueError('The first luminance set and the colour set cannot be deleted.')
+                if s['id'] in ('L', 'RGB') or s.get('filter'):
+                    raise ValueError('The first luminance set and the colour sets cannot be deleted.')
                 if p.stream_of(s['id']).get('mosaic'):
                     raise ValueError('The luminance mosaic was built with this set. Create a new project to change its sets.')
                 p.data['sets'].remove(s)
@@ -695,9 +743,12 @@ class Application:
             scales, problem = luminance_scales(sets), None
         except ValueError as e:
             scales, problem = {}, str(e)
-        c = stream.get('canvas_scale', 1)
+        native = sum(len(paths[s['id']]) for s in sets) == 1
+        built = stream.get('mosaic')
+        c = stream.get('canvas_scale', 1) if built and not native else 1
+        cap = stream.get('max_canvas_mpx') if built and not native else None
         out = dict(threshold_mpx=CANVAS_CAP_MPX, problem=problem, canvas_scale=c,
-                   max_canvas_mpx=stream.get('max_canvas_mpx'),
+                   max_canvas_mpx=cap, native_panel=native,
                    sets=[dict(id=s['id'], label=s.get('label'), panels=len(paths[s['id']]),
                               estimate=copy.deepcopy(s.get('scale_estimate')), **(
                                   {k: scales[s['id']][k] for k in ('rel', 'arcsec_px', 'source')} if s['id'] in scales
@@ -705,13 +756,16 @@ class Application:
         if not scales:
             return out
         finest = min(scales, key=lambda k: (scales[k]['rel'], k))
+        if native:
+            out['finest'] = dict(id=finest, arcsec_px=scales[finest]['arcsec_px'], detail_px=None)
+            return out
         detail = self.finest_detail(finest, paths[finest])
         out['finest'] = dict(id=finest, arcsec_px=scales[finest]['arcsec_px'], detail_px=detail)
         if scales[finest]['arcsec_px']:
             side = 2010 / (scales[finest]['arcsec_px'] / c)
             mpx = side * side / 1e6
             out['lower_bound'] = dict(px=int(round(side)), mpx=round(mpx, 1), gb=round(side * side * 6 / 1e9, 2))
-            out['needs_confirmation'] = mpx > (stream.get('max_canvas_mpx') or CANVAS_CAP_MPX)
+            out['needs_confirmation'] = mpx > (cap or CANVAS_CAP_MPX)
         if detail and detail > 3:
             out['oversampled'] = dict(px_per_detail=round(detail, 2), suggested_canvas_scale=round(2.5 / detail, 3))
         return out
@@ -757,7 +811,9 @@ class Application:
                     worst=float(held.max()) if len(held) else 0.0,
                     points=[[x, y, e] for v in placed for x, y, e in v.get('samples', [])],
                     scale_prior=doc['scale_ratio'] if doc['scale_source'] == 'given' else None,
-                    warning=f'Colour placed panel by panel: {len(placed)} of {len(doc["panels"])} panels. Residuals are '
+                    source=doc.get('source', 'rgb'), channels=doc.get('channels'),
+                    warning=f'Colour placed panel by panel: {len(placed)} of {len(doc["panels"])} panels'
+                            f'{" (R, G and B filters, each on its own)" if doc.get("source") == "filters" else ""}. Residuals are '
                             'held-out tiles; unmeasured areas may differ, so inspect the overlay.')
 
     def place_colour(self, initial=None):
@@ -770,8 +826,13 @@ class Application:
             lum, s = p.stream('luminance'), p.stream('colour')
             if not lum.get('mosaic'):
                 raise ValueError('Build the luminance mosaic first: colour is placed onto it.')
-            paths = p.input_paths('RGB')
-            if not paths:
+            paths = p.colour_inputs()
+            if isinstance(paths, dict):
+                missing = [projects.FILTER_LABELS[f].lower() for f in projects.FILTERS if not paths[f]]
+                if missing:
+                    raise ValueError(f'Add panels to the {" and ".join(missing)} set first.')
+                paths = [x for f, name in zip(projects.FILTERS, ('--red', '--green', '--blue')) for x in (name, *paths[f])]
+            elif not paths:
                 raise ValueError('Add colour panels first.')
             both = p.set('RGB')['stream'] == 'both'
             previous = copy.deepcopy(s)
@@ -787,10 +848,10 @@ class Application:
                                  median=0.0, p95=0.0, worst=0.0, points=[], scale_prior=None,
                                  warning='One colour set feeds both streams: its own mosaic is the colour; nothing is placed.')
             else:
-                command = [sys.executable, '-u', str(ROOT/'mosaic'/'colour_place.py'), *paths, '--canvas', str(p.path(lum['mosaic'])),
-                           '-o', str(partial), '--report', str(partial_report)]
+                command = script(ROOT/'mosaic'/'colour_place.py', *paths, '--canvas', str(p.path(lum['mosaic'])),
+                           '-o', str(partial), '--report', str(partial_report))
                 lum_scale = lum.get('canvas_arcsec_px') or projects.arcsec_px(p.set('L')['optics'])
-                rgb_scale = projects.arcsec_px(p.set('RGB')['optics'])
+                rgb_scale = projects.arcsec_px(p.colour_optics())
                 if lum_scale and rgb_scale:
                     command += ['--scale-ratio', repr(rgb_scale/lum_scale)]
                 if initial:
@@ -878,8 +939,8 @@ class Application:
         baseline = (p.data['geometry']['rotation'], p.data['geometry']['mirror'])
         with tempfile.TemporaryDirectory(prefix='.north-job-', dir=p.folder/'derived') as folder:
             result_path = Path(folder)/'result.json'
-            proc = subprocess.Popen([sys.executable, '-u', str(ROOT/'mosaic'/'orient.py'), str(p.folder),
-                '--result', str(result_path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            proc = subprocess.Popen(script(ROOT/'mosaic'/'orient.py', p.folder,
+                '--result', result_path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace', cwd=ROOT)
             with self.lock:
                 self.process = proc
@@ -948,7 +1009,7 @@ class Application:
             subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
         else:
-            command = [sys.executable, '-u', str(ROOT/'moon_atlas'/'lunaratlas.py'), 'view', str(output)]
+            command = script(ROOT/'moon_atlas'/'lunaratlas.py', 'view', output)
             subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=(os.name != 'nt'))
         return dict(output=str(output), viewer='LunarAtlas')
@@ -1014,6 +1075,63 @@ class Application:
                     if isinstance(e, dict):
                         e['id'] = secrets.token_hex(4)
         self.project.set_chain(doc)
+        self.project.data.pop('template', None)             # the chain is no longer a template's
+
+    # ------------------------------------------------------------ templates and settings (templates.py)
+
+    def need_store(self):
+        if not self.store:
+            raise ValueError('Templates and the default folder are not available in this session.')
+        return self.store
+
+    def project_scale(self, p):
+        """The luminance canvas's pixel scale in ″/px: as built, else as the sets' optics give it; None if unknown."""
+        s = p.stream('luminance')
+        return (s.get('canvas_arcsec_px') or self.canvas_arcsec_px(p, s)) if s.get('mosaic') else self.canvas_arcsec_px(p, {})
+
+    def settings(self):
+        """/api/settings: the default project folder, the templates, and the open project's pixel scale."""
+        with self.lock:
+            folder = self.store.projects_folder() if self.store else None
+            return dict(enabled=self.store is not None, projects_folder=folder,
+                        projects_folder_available=bool(folder and Path(folder).is_dir()),
+                        templates=self.store.list() if self.store else [],
+                        arcsec_px=self.project_scale(self.project) if self.project else None)
+
+    def save_template(self, name, overwrite=False):
+        p = self.project
+        return self.need_store().save(name, p.chain_doc(), self.project_scale(p), overwrite)
+
+    def apply_template(self, t, fit=True):
+        """Apply a template and optionally fit its sizes to the built luminance canvas."""
+        p = self.project
+        built = bool(p.stream('luminance').get('mosaic'))
+        doc, notes = t['chain'], []
+        target = self.project_scale(p) if built and fit else None
+        fitted = bool(t['arcsec_px'] and target)
+        if fitted:
+            doc, notes = templates.fit(doc, t['arcsec_px'], target)
+        self.import_chain(doc)
+        p.data['template'] = dict(name=t['name'], arcsec_px=t['arcsec_px'], fitted_to=target if fitted else None,
+                                  pending=bool(fit and t['arcsec_px'] and not built), notes=notes)
+        return notes
+
+    def fit_pending_template(self, p):
+        """After the luminance build: a template applied before the pixel scale was known is fitted now."""
+        t = p.data.get('template')
+        if not isinstance(t, dict) or t.get('pending') is not True:
+            return
+        target = p.stream('luminance').get('canvas_arcsec_px')
+        t['pending'] = False
+        try:
+            source = templates.clean_scale(t.get('arcsec_px'))
+            if not target or not source:
+                return
+            doc, notes = templates.fit(p.chain_doc(), source, target)
+            p.set_chain(doc)
+            t.update(fitted_to=target, notes=notes)
+        except (ValueError, TypeError, ArithmeticError):
+            pass                                          # the chain stays as it was applied
 
     def analysis(self):
         """/api/analysis: every enabled block's readouts (Appendix A) and the probe they came from."""
@@ -1044,10 +1162,13 @@ class Application:
             return dict(panels=[], summary=None)
         doc = json.loads(self.project.path(report).read_text('utf-8'))
         rows = [dict(name=n, state=e['state'], reason=e.get('reason'), model=e.get('model'), tiles=e.get('tiles'),
-                     held_out_rms=e.get('held_out_rms'), rgb_shift={c: e['rgb_shift'][c]['why'] for c in 'rb'})
+                     held_out_rms=e.get('held_out_rms'), filter=e.get('filter'),
+                     rgb_shift={c: e['rgb_shift'][c]['why'] for c in 'rb'} if 'rgb_shift' in e else None)
                 for n, e in sorted(doc['panels'].items())]
         return dict(panels=rows, summary=doc['summary'], k=doc['k'], scale_source=doc['scale_source'],
-                    photometry=dict(overlaps=doc['photometry']['overlaps'], notes=doc['photometry']['notes']))
+                    source=doc.get('source', 'rgb'), channels=doc.get('channels'),
+                    photometry=dict(overlaps=doc['photometry']['overlaps'], notes=doc['photometry']['notes'],
+                                    balance=doc['photometry'].get('balance')))
 
     def get_scene(self):
         if self.scene is None:
@@ -1120,6 +1241,8 @@ class Application:
                 h.reply(json.dumps(doc, indent=2).encode(), 'application/json')
             elif path == '/api/state':
                 h.json(self.status())
+            elif path == '/api/settings':
+                h.json(self.settings())
             elif path == '/api/render-status':
                 self.require(dict(id=query.get('id', [''])[0]))
                 rid = query.get('rid', [''])[0]
@@ -1268,13 +1391,12 @@ class Application:
         try:
             if path == '/api/upload':
                 q = parse_qs(urlsplit(h.path).query)
-                temporary = target = None
+                project_id = dict(id=q.get('id', [''])[0])
                 with self.lock:
-                    p = self.require(dict(id=q.get('id', [''])[0]))
+                    p = self.require(project_id)
                     self.idle()
                     key = q.get('set', [''])[0]
-                    if key not in {x['id'] for x in p.data['sets']} or p.stream_of(key).get('mosaic'):
-                        raise ValueError('Choose an unbuilt panel set.')
+                    destination = self.input_set(key)
                     name = Path(q.get('name', ['panel'])[0]).name
                     if Path(name).suffix.lower().lstrip('.') not in mc.DEFAULT_EXTS:
                         raise ValueError('Upload TIFF, PNG or JPEG panels.')
@@ -1285,6 +1407,7 @@ class Application:
                         raise ValueError('Empty upload or insufficient free disk space.')
                     target = folder/(uuid.uuid4().hex[:12]+'-'+name)
                     temporary = folder/f'.{target.name}.upload'
+                    self.active_uploads[p] = self.active_uploads.get(p, 0) + 1
                 try:
                     # Do not hold the application lock while a browser trickles a multi-gigabyte file.  The final
                     # lock below rechecks the project and set before registering the completed, private temp file.
@@ -1296,24 +1419,32 @@ class Application:
                                 raise ValueError('Upload interrupted.')
                             f.write(data)
                             left -= len(data)
+                    if key == 'RGB':
+                        from mosaic_builder import header_size
+                        if header_size(str(temporary))[2] < 3:
+                            raise ValueError(f'{name}: {MONO_IN_RGB}')
                     with self.lock:
-                        p = self.require(dict(id=q.get('id', [''])[0]))
+                        if self.require(project_id) is not p:
+                            raise ValueError('The project was reopened while this upload was in progress.')
                         self.idle()
-                        if key not in {x['id'] for x in p.data['sets']} or p.stream_of(key).get('mosaic'):
+                        s = self.input_set(key)
+                        if s is not destination:
                             raise ValueError('The panel set changed while this upload was in progress.')
                         os.replace(temporary, target)
-                        current = p.set(key)['inputs']
-                        if str(target) not in current:
-                            current.append(str(target))
-                        stream_name = 'colour' if p.set(key)['stream'] == 'both' else p.set(key)['stream']
-                        p.refresh_state(stream_name)
+                        s['inputs'].append(str(target.relative_to(p.folder)))     # the project can be moved
+                        for stream in STREAMS if s['stream'] == 'both' else (s['stream'],):
+                            p.refresh_state(stream)
                         p.save()
                 except BaseException:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
-                    if target is not None:
-                        target.unlink(missing_ok=True)
+                    temporary.unlink(missing_ok=True)
+                    target.unlink(missing_ok=True)
                     raise
+                finally:
+                    with self.lock:
+                        self.active_uploads[p] -= 1
+                        if not self.active_uploads[p]:
+                            del self.active_uploads[p]
+                        self.touch_request()
                 with self.lock:
                     h.json(self.status())
                 return True
@@ -1327,6 +1458,10 @@ class Application:
                         with file_lock(str(self.history.path), timeout=1):
                             self.history.write([])
                     self.history_error = None
+                elif path == '/api/settings':
+                    self.need_store().set_projects_folder(o.get('projects_folder'))
+                elif path == '/api/template-delete':
+                    self.need_store().delete(o.get('name'))
                 elif path == '/api/close':
                     self.require(o)
                     self.idle()
@@ -1334,10 +1469,17 @@ class Application:
                     self.worker.cancel()
                     self.project = self.lease = self.scene = None
                     self.job = dict(state='idle')
+                elif path == '/api/quit':
+                    # answered first, then the server stops: serve() cancels a running job and releases the project
+                    h.json(dict(quit=True))
+                    h.server.shutdown_requested = True
+                    threading.Thread(target=h.server.shutdown, daemon=True).start()
+                    return True
                 elif path in ('/api/new', '/api/open'):
                     # BUGS.md bug 27 / bugs-codex.md CODEX-01: a browser text box has no cwd of its own to resolve
                     # a relative path against, unlike the CLI, which also calls select() with paths from the shell
-                    self.select(mc.require_absolute_path(o['folder'], 'project folder'), path == '/api/new', o.get('name', 'Untitled Moon'))
+                    self.select(mc.require_absolute_path(o['folder'], 'project folder'), path == '/api/new',
+                                o.get('name') or 'Untitled Moon', o.get('template') if path == '/api/new' else None)
                 else:
                     p = self.require(o)
                     if path == '/api/inputs':
@@ -1350,6 +1492,18 @@ class Application:
                         self.start('Build mosaics', lambda: self.build(keys, canvas))
                     elif path == '/api/sets':
                         self.sets_op(o)
+                    elif path == '/api/unbuild':
+                        self.idle()
+                        names = o.get('streams')
+                        if not isinstance(names, list) or not names or any(n not in STREAMS for n in names):
+                            raise ValueError('Choose luminance or colour.')
+                        if len(set(names)) != len(names):
+                            raise ValueError('Choose each stream once.')
+                        if any(not p.stream(n).get('mosaic') for n in names):
+                            raise ValueError('This mosaic is not built.')
+                        p.unbuild('luminance' if 'luminance' in names else 'colour')
+                        self.scene = None
+                        p.save()
                     elif path == '/api/match':
                         self.start('Match colour to luminance', self.match)
                     elif path == '/api/check-match':
@@ -1362,32 +1516,52 @@ class Application:
                         self.idle()
                         if not p.stream('luminance').get('mosaic'):
                             raise ValueError('Build the luminance mosaic first.')
-                        colour = p.input_paths('RGB')
-                        if len(colour) != 1:
+                        colour = p.colour_inputs()
+                        if isinstance(colour, dict) or len(colour) != 1:
                             raise ValueError('Control points place a single-image colour set; this set has several panels.')
                         T = manual_match(o['rgb_points'], o['l_points'])['matrix']
                         initial = {Path(colour[0]).stem: T}
                         self.start('Place colour from control points', lambda: self.place_colour(initial))
-                    elif path in ('/api/chain', '/api/geometry', '/api/previews', '/api/chain-file'):
+                    elif path == '/api/template-save':
+                        self.save_template(o.get('name'), o.get('overwrite') is True)
+                    elif path in ('/api/chain', '/api/geometry', '/api/previews', '/api/chain-file', '/api/template-apply'):
                         # edits carry the revision they were made on: a stale one is refused, not merged (T-STALE)
                         if o.get('revision') != p.data['revision']:
                             h.json(dict(error='The project changed elsewhere. Your change was kept here; it is sent '
                                               'again on top of the newer project.', conflict=True), 409)
                             return True
                         if path == '/api/chain':
+                            template = templates.validate_origin(o['template']) if 'template' in o else None
                             p.set_chain(o['chain'])
+                            if 'template' in o:               # undoing a template: what the chain came from before
+                                if template is not None:
+                                    if p.stream('luminance').get('mosaic'):
+                                        template['pending'] = False
+                                    p.data['template'] = template
+                                else:
+                                    p.data.pop('template', None)
+                            elif isinstance(p.data.get('template'), dict):
+                                p.data['template']['pending'] = False
                         elif path == '/api/chain-file':
                             self.import_chain(o['chain'])
+                        elif path == '/api/template-apply':
+                            self.apply_template(self.need_store().load(o.get('name')), o.get('fit', True) is not False)
                         elif path == '/api/geometry':
-                            old = dict(p.data['geometry'])
+                            old = p.data['geometry']
+                            geometry = old
+                            view = p.data['view']
                             if 'geometry' in o:
-                                p.set_geometry(o['geometry'])
+                                geometry = dict(old, **o['geometry'])
+                                p.validate_geometry(geometry)
                                 if p.stream('luminance').get('mosaic'):
-                                    self.get_scene().geometry(p.data['geometry'])   # a common crop must exist
+                                    self.get_scene().geometry(geometry)   # a common crop must exist
                             if 'view' in o:
-                                p.set_view(o['view'])
+                                view = dict(view, **o['view'])
+                                p.validate_view(view)
                             if p.stream('luminance').get('mosaic'):
-                                self.move_previews(old, p.data['geometry'])
+                                self.move_previews(old, geometry)
+                            p.data['geometry'] = geometry
+                            p.data['view'] = view
                         else:
                             self.preview_op(o)
                         p.save()

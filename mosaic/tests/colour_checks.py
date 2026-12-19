@@ -8,6 +8,10 @@ T-DE      placement errors leave "visibly wrong" colour (ΔE*ab > 2.3, lightness
 T-COARSE  colour 6× coarser than the canvas still places, within T-PLACE's tolerance × 6
           and: the scale is estimated when no optics give it; per-panel gains and sky are matched; a colour set
           feeding both streams needs no placement
+T-FILTER  mono R, G and B filter sets — each with its own panel layout, its own offset from the luminance (atmospheric
+          dispersion: red and blue 1.2 px apart) and its own exposure — are each placed within 0.25 canvas px; the
+          independent channel check measures R–G, B–G and every channel against the luminance under 0.1 px
+          systematic; the filters come out balanced; the scale of panels over 1000 px is estimated (not ≈ 15×)
 """
 from pathlib import Path
 import sys
@@ -179,6 +183,66 @@ class Placement(unittest.TestCase):
         self.assertGreater(doc['photometry']['overlaps'], 10)
 
 
+def filter_panels(folder, size=3072, panel_px=1200):
+    """A luminance canvas and three filter sets cut from one channel each of the same scene, at its scale: each
+    filter shifted by its own offset and drift, with its own grid and gain. Returns (scene, truth, gains)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    scene = sharp_disk(size)
+    lum = np.rint(scene.astype(np.float32).mean(axis=2)).astype(np.uint16)
+    tifffile.imwrite(folder/'L.tif', np.repeat(lum[..., None], 3, axis=2), photometric='rgb')
+    rng = np.random.default_rng(5)
+    offsets = dict(R=np.array([.6, -.5]), G=np.array([0.0, 0.0]), B=np.array([-.6, .5]))
+    gains = dict(R=.7, G=1.0, B=1.4)
+    truth = {}
+    for c, f in enumerate('RGB'):
+        (folder/f).mkdir(exist_ok=True)
+        step = panel_px + 60 * c                                # a different layout per filter
+        cut = lambda img: cut_panels(img, panel_px=step, overlap=.3, scales=(1.0,))
+        panels = cut(scene)
+        for i, q in enumerate(panels):
+            d = offsets[f] + np.array([.8, .4]) * i / max(1, len(panels) - 1)
+            shifted = cv2.warpAffine(scene, np.float32([[1, 0, -d[0]], [0, 1, -d[1]]]), (size, size), flags=cv2.INTER_LANCZOS4)
+            img = cut(shifted)[i]['image'][..., c].astype(np.float32) / 65535
+            img = np.clip(img * gains[f] + .004 + rng.normal(0, .002, img.shape), 0, 1)
+            tifffile.imwrite(folder/f/f"{f}-{q['id']}.tif", np.rint(img * 65535).astype(np.uint16), photometric='minisblack')
+            M = q['panel_to_canvas'].copy()
+            M[:2, 2] += d
+            truth[f"{f}-{q['id']}"] = dict(matrix=M, k1=0.0)
+    return scene, truth, gains
+
+
+class Filters(unittest.TestCase):
+    def test_t_filter_each_filter_placed_and_checked(self):
+        with tempfile.TemporaryDirectory(prefix='filters-') as tmp:
+            folder = Path(tmp)
+            scene, truth, gains = filter_panels(folder)
+            args = types.SimpleNamespace(panels=[], red=[str(folder/'R')], green=[str(folder/'G')], blue=[str(folder/'B')],
+                                         balance='disk', canvas=str(folder/'L.tif'), output=str(folder/'cc.tif'),
+                                         report=str(folder/'cc.json'), scale_ratio=None, initial=None, workers=4)
+            doc = cp.run(args, log=lambda s: None)
+            self.assertEqual(doc['source'], 'filters')
+            self.assertAlmostEqual(doc['scale_ratio'], 1.0, delta=.01)
+            placed = {n: e for n, e in doc['panels'].items() if e['state'] == 'placed'}
+            self.assertEqual(len(placed), len(truth))
+            self.assertEqual({e['filter'] for e in placed.values()}, {'R', 'G', 'B'})
+            self.assertTrue(all('rgb_shift' not in e for e in placed.values()))
+            for name, err in truth_errors(doc, truth).items():
+                self.assertLessEqual(float(np.sqrt(np.mean(err ** 2))), .25, name)
+            for pair in ('R–G', 'B–G', 'R–L', 'G–L', 'B–L', 'RGB–L'):
+                c = doc['channels'][pair]
+                self.assertGreater(c['tiles'], 20, pair)
+                self.assertLess(float(np.hypot(*c['systematic_px'])), .1, pair)
+                self.assertLess(c['median_px'], .25, pair)
+            # balanced: the exposures 0.7, 1 and 1.4 are undone, up to the scene's own colour
+            rgba = tifffile.imread(folder/'cc.tif').astype(np.float32) / 65535
+            ideal = scene.astype(np.float32) / 65535
+            on = (rgba[..., 3] > .99) & (ideal.mean(axis=2) > .1)
+            ratio = [np.median(rgba[..., c][on]) / np.median(ideal[..., c][on]) for c in range(3)]
+            self.assertLess(max(ratio) / min(ratio), 1.15, ratio)
+            g = doc['photometry']['balance']['gains']
+            self.assertGreater(g[0], g[1]); self.assertGreater(g[1], g[2])  # red was exposed darkest, blue brightest
+
+
 class Application(unittest.TestCase):
     def test_a_set_feeding_both_streams_is_its_own_colour(self):
         from app import Application as App
@@ -202,6 +266,52 @@ class Application(unittest.TestCase):
                 lab_in, lab_out = F.rgb_to_lab(rgb.astype(np.float32) / 65535), F.rgb_to_lab(out)
                 lit = lab_in[..., 0] > 20
                 self.assertLess(float(np.abs(lab_in[..., 1:] - lab_out[..., 1:])[lit].mean()), .3)   # its own colour
+            finally:
+                app.close()
+
+    def test_filter_sets_in_a_project(self):
+        """R, G and B filter sets: chosen instead of the RGB set, all three needed, mono refused in the RGB set,
+        built into one colour image whose report names each panel's filter and the channel check."""
+        from app import Application as App
+        import project as projects
+        with tempfile.TemporaryDirectory(prefix='filters-app-') as tmp:
+            root = Path(tmp)
+            scene = sharp_disk(1536)
+            tifffile.imwrite(root/'L.tif', np.rint(scene.astype(np.float32).mean(axis=2)).astype(np.uint16), photometric='minisblack')
+            for c, f in enumerate('RGB'):
+                (root/f).mkdir()
+                for q in cut_panels(scene, panel_px=900 + 40 * c, overlap=.3, scales=(1.0,)):
+                    tifffile.imwrite(root/f/f"{q['id']}.tif", np.ascontiguousarray(q['image'][..., c]), photometric='minisblack')
+            app = App()
+            try:
+                app.select(root/'moon.lunarmosaic', True, 'Filters')
+                with self.assertRaisesRegex(ValueError, 'filter'):
+                    app.inputs('RGB', [str(root/'R')])                   # mono in the RGB set: points to the filters
+                app.inputs('L', [str(root/'L.tif')])
+                app.sets_op(dict(op='colour-mode', mode='filters'))
+                p = app.project
+                self.assertEqual(sorted(p.filters()), ['B', 'G', 'R'])
+                with self.assertRaises(ValueError):
+                    app.sets_op(dict(op='delete', set=dict(id='G')))      # the three go together
+                app.inputs('R', [str(root/'R')]); app.inputs('G', [str(root/'G')])
+                self.assertEqual(p.stream('colour')['state'], 'empty')    # two of three filters: not ready
+                app.inputs('B', [str(root/'B')])
+                self.assertEqual(p.stream('colour')['state'], 'ready')
+                p.set('RGB')['inputs'] = [str(root/'L.tif')]
+                with self.assertRaisesRegex(ValueError, 'not both'):
+                    p.validate()
+                p.set('RGB')['inputs'] = []
+                self.assertEqual(app.build(['L', 'RGB']), {'L': 'built', 'RGB': 'built'})
+                self.assertIn('R, G and B filters', p.match['warning'])
+                rows = app.placement()
+                self.assertEqual(rows['source'], 'filters')
+                self.assertEqual({x['filter'] for x in rows['panels']}, {'R', 'G', 'B'})
+                self.assertTrue(all(x['rgb_shift'] is None for x in rows['panels']))
+                self.assertLess(float(np.hypot(*rows['channels']['R–G']['systematic_px'])), .1)
+                with self.assertRaises(ValueError):
+                    p.set_colour_mode('rgb')                              # placed: change the panels first
+                reopened = projects.Project.open(p.folder)                # the filter sets survive a reopen
+                self.assertEqual(sorted(reopened.filters()), ['B', 'G', 'R'])
             finally:
                 app.close()
 

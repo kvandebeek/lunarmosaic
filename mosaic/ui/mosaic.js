@@ -10,6 +10,7 @@ let scale = 1, offset = {x: 0, y: 0}, fitted = true, geometry = null, previewVer
 let polling = false, importing = false, loadedProject = null, editor = null, previews = null;
 let analysis = {}, analysisTimer = null, analysisTicket = 0, analysisVersion = 0, shownChain = '';
 let buildCanvas = null, estimateVersion = 0, estimateRevision = null, recentVersion = 0, exportVersion = 0, refreshTimer = null;
+let canvasEstimate = null;
 let colourStale = false;   // bugs-codex.md CODEX-04: a failed re-placement's previous colour result
 let mainStale = false;     // BUGS.md bug 19: the mosaic/detail view skipped a refresh while a preview covered it
 let histogram = null;
@@ -95,9 +96,9 @@ function mutate(path, data = {}) {
 // BUGS.md bug 14: a path box with no way to browse for one. 'save' asks for a not-yet-existing name (a new
 // project folder, an export file); 'folder' and 'file' ask for something that already exists. macOS only; a
 // box can still always be typed into.
-async function browse(kind, input, name) {
+async function browse(kind, input, name, start) {
   try {
-    const q = new URLSearchParams({kind, start: input.value.trim()});
+    const q = new URLSearchParams({kind, start: input.value.trim() || start || ''});
     if (name) q.set('name', name);
     const r = await api('choose?' + q);
     if (!r.supported) { message('No file chooser is available here (macOS only). Type the path instead.'); return; }
@@ -126,6 +127,12 @@ const chainSave = new Autosave({
 
 const lum = p => p.sets.filter(s => s.stream === 'luminance');
 const colourSet = p => p.sets.find(s => s.id === 'RGB');
+// the colour from one RGB set, or from three mono sets shot through R, G and B filters
+const filterSets = p => ['R', 'G', 'B'].map(f => p.sets.find(s => s.filter === f)).filter(Boolean);
+const colourSets = p => filterSets(p).length ? filterSets(p) : [colourSet(p)];
+const colourPanels = p => colourSets(p).reduce((n, s) => n + s.inputs.length, 0);
+const hasColour = p => colourSets(p).every(s => s.inputs.length);
+const PAIRS = ['R–G', 'B–G', 'R–L', 'G–L', 'B–L', 'RGB–L'];
 const built = (p, name) => !!p?.[name]?.mosaic;
 
 function showPage(next) {
@@ -139,6 +146,7 @@ function showPage(next) {
   if (page === 'edit' && built(state.project, 'luminance')) { refreshPreview(); loadAnalysis(); }
   if (page === 'import') loadEstimate();
   if (page === 'projects' || !state.project) loadRecent();
+  if (page === 'projects' || page === 'edit' || !state.project) loadSettings();
 }
 
 function showVisibility() {
@@ -182,6 +190,117 @@ async function loadRecent() {
   } catch (e) { $('#recent-warning').textContent = e.message; }
 }
 
+// ---------------------------------------------------------------- templates and the default project folder
+
+let settings = {enabled: false, projects_folder: null, projects_folder_available: false, templates: [], arcsec_px: null};
+const fileName = text => text.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '-').replace(/^[.\s]+|[.\s]+$/g, '');
+const projectName = () => $('#project-name').value.trim() || 'Untitled Moon';
+const scaleText = a => `${a.toFixed(3)} ″/px`;
+
+// The new project's folder follows its name inside the default folder, until the folder box is edited by hand.
+function suggestFolder() {
+  const box = $('#project-folder'), auto = box.dataset.auto || '';
+  if (box.value.trim() && box.value !== auto) return;
+  const name = fileName($('#project-name').value.trim());
+  const next = settings.projects_folder_available && name ? `${settings.projects_folder.replace(/[/\\]+$/, '')}/${name}.lunarmosaic` : '';
+  box.value = box.dataset.auto = next;
+}
+
+function templateOption(t) {
+  const n = t.blocks.luminance + t.blocks.colour + t.blocks.final;
+  return h('option', {value: t.name, text: `${t.name} · ${n} block${n === 1 ? '' : 's'}${t.arcsec_px ? ` · ${scaleText(t.arcsec_px)}` : ''}`});
+}
+
+function renderSettings() {
+  const s = settings;
+  $('#default-folder-row').hidden = !s.enabled;
+  $('#default-folder-info').textContent = !s.projects_folder ? 'No default folder for new projects yet.'
+    : s.projects_folder_available ? `New projects go to ${s.projects_folder}.`
+    : `The default folder ${s.projects_folder} is not available (is the drive connected?).`;
+  $('#default-folder-change').textContent = s.projects_folder ? 'Change…' : 'Set a default folder…';
+  suggestFolder();
+  for (const select of [$('#project-template'), $('#template-select')]) {
+    const chosen = select.value;
+    select.replaceChildren(...(select.id === 'project-template' ? [h('option', {value: '', text: 'No template · start with empty chains'})] : []), ...s.templates.map(templateOption));
+    if ([...select.options].some(o => o.value === chosen)) select.value = chosen;
+  }
+  $('#project-template-row').hidden = !s.templates.length;
+  $('#template-section').hidden = !s.enabled;
+  $('#template-use').hidden = !s.templates.length;
+  renderTemplateInfo();
+}
+
+function renderTemplateInfo() {
+  const t = settings.templates.find(x => x.name === $('#template-select').value), mine = settings.arcsec_px;
+  const fit = $('#template-fit').checked;
+  const luminanceBuilt = built(state.project, 'luminance');
+  let text = '';
+  if (t) {
+    text = `${t.blocks.luminance} luminance, ${t.blocks.colour} colour and ${t.blocks.final} final blocks replace the ones below. `;
+    if (!t.arcsec_px) text += 'It was saved without a pixel scale, so it is applied as saved.';
+    else if (!luminanceBuilt) text += fit ? `Saved at ${scaleText(t.arcsec_px)}. Sizes will be fitted when luminance is built.` : 'Applied as saved.';
+    else if (!mine) text += `Saved at ${scaleText(t.arcsec_px)}. This mosaic's scale is unknown, so the template is applied as saved.`;
+    else if (Math.abs(t.arcsec_px / mine - 1) <= .03) text += `Saved at ${scaleText(t.arcsec_px)}, the scale of this mosaic.`;
+    else text += `Saved at ${scaleText(t.arcsec_px)}. This mosaic is at ${scaleText(mine)}. ${fit ? `Pixel sizes are multiplied by ${(t.arcsec_px / mine).toFixed(2)} and the wavelet layers move with them.` : 'Applied as saved.'}`;
+  }
+  $('#template-info').textContent = text;
+  $('#template-fit').disabled = !(t?.arcsec_px && (!luminanceBuilt || mine));
+  const name = $('#template-name').value.trim().replace(/\s+/g, ' ');
+  $('#template-save').textContent = settings.templates.some(x => x.name.toLowerCase() === name.toLowerCase()) ? 'Replace' : 'Save';
+  const o = state.project?.template;
+  $('#template-origin').textContent = !o ? '' : `These blocks started from “${o.name}”${o.fitted_to && o.arcsec_px ? `, fitted from ${scaleText(o.arcsec_px)} to ${scaleText(o.fitted_to)}` : o.pending ? ', to be fitted when the luminance is built' : ', as saved'}.`;
+}
+
+let settingsVersion = 0;
+async function loadSettings() {
+  const ticket = ++settingsVersion;
+  try { const s = await api('settings'); if (ticket === settingsVersion) { settings = s; renderSettings(); } }
+  catch (e) { message(e.message); }
+}
+
+async function applyTemplate() {
+  const name = $('#template-select').value;
+  if (!name) return;
+  try {
+    const previous = JSON.parse(JSON.stringify(chainSave.working)), origin = state.project.template || null;
+    await chainSave.flush().catch(() => {});
+    const fit = $('#template-fit');
+    await mutate('template-apply', {name, fit: !fit.disabled && fit.checked});
+    const redraw = () => { shownChain = ''; render(); scheduleRefresh(); loadAnalysis(); };
+    redraw();
+    const o = state.project.template || {};
+    undoToast(`Template “${name}” applied${o.fitted_to && o.arcsec_px ? `, fitted from ${scaleText(o.arcsec_px)} to ${scaleText(o.fitted_to)}` : ' as saved'}.${(o.notes || []).map(n => ' ' + n).join('')}`,
+      () => mutate('chain', {chain: previous, template: origin}).then(redraw).catch(err => message(err.message)));
+  } catch (e) { message(e.message); }
+}
+
+async function saveTemplate() {
+  const name = $('#template-name').value.trim().replace(/\s+/g, ' ');
+  if (!name) { message('Give the template a name.'); $('#template-name').focus(); return; }
+  const overwrite = settings.templates.some(x => x.name.toLowerCase() === name.toLowerCase());
+  if (!await action('template-save', {name, overwrite})) return;
+  await loadSettings();
+  $('#template-select').value = settings.templates.find(x => x.name.toLowerCase() === name.toLowerCase())?.name || $('#template-select').value;
+  $('#template-name').value = ''; renderTemplateInfo();
+  message(`Template “${name}” ${overwrite ? 'replaced' : 'saved'}${settings.arcsec_px ? ` at ${scaleText(settings.arcsec_px)}` : ' without a pixel scale (enter the camera and optics of the sets to have it fitted later)'}.`);
+}
+
+async function deleteTemplate() {
+  const name = $('#template-select').value;
+  if (!name || !confirm(`Delete the template “${name}”? Projects that used it keep their blocks.`)) return;
+  try { await api('template-delete', {name}); await loadSettings(); } catch (e) { message(e.message); }
+}
+
+async function changeDefaultFolder() {
+  try {
+    const r = await api('choose?' + new URLSearchParams({kind: 'folder', start: settings.projects_folder || ''}));
+    if (!r.supported) { message('No file chooser is available here (macOS only).'); return; }
+    if (!r.path) return;
+    await api('settings', {projects_folder: r.path});
+    await loadSettings();
+  } catch (e) { message(e.message); }
+}
+
 // ---------------------------------------------------------------- import: streams of sets
 
 const setCards = new Map();
@@ -195,11 +314,31 @@ const opticsOf = card => Object.fromEntries(['pixel_um', 'focal_mm', 'barlow', '
 const arcsec = o => o.pixel_um && o.focal_mm ? 206.265 * o.pixel_um / (o.focal_mm * (o.barlow || 1)) : null;
 const setName = (p, id) => p.sets.find(x => x.id === id)?.label || id;
 
+let quitting = false;                              // after Quit: nothing answers the poll any more
+async function quit() {
+  const running = state.job?.state === 'running';
+  if (!confirm(running ? `Quit LunarMosaic? "${state.job.action || 'The current operation'}" is still running and will be cancelled.`
+                       : 'Quit LunarMosaic? Your project is saved.')) return;
+  try { await chainSave.flush().catch(() => {}); await queue; await api('quit', {}); }
+  catch (e) { message(e.message); return; }
+  quitting = true;
+  document.body.replaceChildren(h('main', {class: 'quit-page'}, h('h1', {text: 'LunarMosaic has quit.'}),
+    h('p', {class: 'hint', text: 'You can close this tab. Start LunarMosaic again from its icon.'})));
+  window.close();                                  // only closes a tab a script opened; otherwise the page says so
+}
+
+async function changeSources(streams) {
+  const lumToo = streams.includes('luminance');
+  const what = lumToo ? 'the luminance mosaic' + (built(state.project, 'colour') ? ' and its colour placement' : '') : 'the colour placement';
+  if (!confirm(`Change this set's panels or optics?\n\nThis sets aside ${what} and resets coverage to the full canvas. Build again after changing the set.`)) return;
+  if (await action('unbuild', {streams})) showPage('import');
+}
+
 function setCard(s) {
   const key = s.id;
   const card = h('article', {class: 'card set', dataset: {set: key}},
     h('div', {class: 'set-title'}, h('input', {class: 'set-label', 'aria-label': 'Set name', maxlength: 120}), h('span', {class: 'tag state'}),
-      key !== 'L' && key !== 'RGB' ? h('button', {class: 'icon remove-set', type: 'button', title: 'Remove this set', 'aria-label': 'Remove this set'}, '×') : null),
+      key !== 'L' && key !== 'RGB' && !s.filter ? h('button', {class: 'icon remove-set', type: 'button', title: 'Remove this set', 'aria-label': 'Remove this set'}, '×') : null),
     h('label', {class: 'drop', tabindex: 0}, h('span', {class: 'drop-icon', text: '＋'}), h('strong', {text: 'Choose a folder of panels'}),
       h('span', {text: 'TIFF, PNG or JPEG · originals stay untouched'}), h('input', {type: 'file', webkitdirectory: true, multiple: true, hidden: true, class: 'folder-upload'})),
     h('div', {class: 'divider', text: 'or use a local folder directly'}),
@@ -210,7 +349,7 @@ function setCard(s) {
         .map(([c, l, ph, step]) => { const inp = h('input', {class: `${c} numeric-input`, type: 'text', inputmode: 'decimal', 'data-min': 0, placeholder: ph, 'aria-label': l});
           return h('label', {}, l, h('span', {class: 'param-inputs'}, inp, spinner(inp, {step, min: 0}))); }))),
     h('p', {class: 'scale hint'}), h('div', {class: 'scale-actions button-row'}),
-    h('div', {class: 'set-summary'}), h('div', {class: 'set-error'}),
+    h('div', {class: 'set-summary'}), h('div', {class: 'set-error'}), h('div', {class: 'rebuild-row button-row'}),
     h('details', {class: 'files'}, h('summary', {text: 'Panel list'}), h('ul', {})));
   $('.set-label', card).onchange = () => mutate('sets', {op: 'update', set: {id: key, label: $('.set-label', card).value}}).catch(e => message(e.message));
   $('.remove-set', card)?.addEventListener('click', () => mutate('sets', {op: 'delete', set: {id: key}}).catch(e => message(e.message)));
@@ -241,6 +380,7 @@ function renderSets(p, busy) {
     if (fresh) { card = setCard(s); setCards.set(s.id, card); }
     const home = s.stream === 'luminance' ? $('#lum-sets') : $('#colour-sets');
     if (card.parentElement !== home) home.append(card);
+    card.hidden = s.id === 'RGB' && filterSets(p).length > 0;      // filter colour: the R, G and B cards instead
     const stream = p[s.stream === 'luminance' ? 'luminance' : 'colour'];
     if (fresh || loadedProject !== p.id || !card.contains(document.activeElement)) {
       $('.set-label', card).value = s.label || s.id;
@@ -248,7 +388,7 @@ function renderSets(p, busy) {
       $('.pixel', card).value = o.pixel_um ? decimalText(o.pixel_um) : ''; $('.focal', card).value = o.focal_mm ? decimalText(o.focal_mm) : '';
       $('.barlow', card).value = o.barlow ? decimalText(o.barlow) : ''; $('.aperture', card).value = o.aperture_mm ? decimalText(o.aperture_mm) : '';
     }
-    $('.state', card).textContent = stream.mosaic ? 'built' : s.inputs.length ? 'ready' : s.stream === 'colour' ? 'optional' : 'empty';
+    $('.state', card).textContent = stream.mosaic ? 'built' : s.inputs.length ? 'ready' : s.filter ? 'needed' : s.stream === 'colour' ? 'optional' : 'empty';
     const hd = s.headers;
     $('.set-summary', card).textContent = `${s.inputs.length} panel${s.inputs.length === 1 ? '' : 's'}` +
       (hd ? ` · ${hd.min_width}–${hd.max_width} × ${hd.min_height}–${hd.max_height} px · ${hd.depths.join(', ')}` : '');
@@ -265,20 +405,27 @@ function renderSets(p, busy) {
     } else $('.scale', card).textContent = s.stream === 'luminance' && mixed ? 'Enter the optics, or let LunarMosaic measure the scale: sets of different scales need it.'
       : s.stream === 'luminance' ? 'A single set needs no optics.' : 'Optional: the optics speed up placing colour.';
     if (!a && !est && s.stream === 'luminance' && mixed) actions.append(h('button', {class: 'btn small', type: 'button', onclick: () => action('sets', {op: 'estimate'})}, 'Measure the scale'));
-    const locked = busy || !!stream.mosaic || importing || (s.stream === 'luminance' && both);
+    const locked = busy || !!stream.mosaic || importing || (s.stream === 'luminance' && both)
+      || (s.stream === 'both' && built(p, 'luminance'));
     card.dataset.locked = locked ? 'true' : 'false';
     $('.drop', card).classList.toggle('locked', locked);
     $$('input,button', card).forEach(el => { el.disabled = locked; });
+    // a built set is locked to the panels it was built from; changing them means building that mosaic again
+    const builtStreams = (s.stream === 'both' ? ['luminance', 'colour'] : [s.stream]).filter(n => built(p, n));
+    $('.rebuild-row', card).replaceChildren(...builtStreams.length ? [h('button', {class: 'btn small', type: 'button', disabled: busy || importing,
+      onclick: () => changeSources(builtStreams)}, 'Change panels or optics…')] : []);
   }
   $('#colour-both').checked = both;
-  $('#colour-both').disabled = busy || built(p, 'luminance') || built(p, 'colour') || lum(p).some(s => s.inputs.length);
+  $('#colour-both').disabled = busy || built(p, 'luminance') || built(p, 'colour') || lum(p).some(s => s.inputs.length) || filterSets(p).length > 0;
+  $('#colour-filters').checked = filterSets(p).length > 0;
+  $('#colour-filters').disabled = busy || importing || built(p, 'colour') || both;
   $('#add-lum-set').disabled = busy || built(p, 'luminance') || both;
 }
 
 // "The colour panels are 2.1× coarser than the luminance canvas" (plan phase 7, item 1)
 function ratioSentence(p) {
   const finest = Math.min(...lum(p).filter(s => s.inputs.length).map(s => arcsec(s.optics || {}) || Infinity));
-  const c = arcsec(colourSet(p).optics || {});
+  const c = colourSets(p).map(s => arcsec(s.optics || {})).find(Boolean);
   if (!Number.isFinite(finest) || !c || colourSet(p).stream === 'both') return '';
   const r = c / finest;
   return r > 1.01 ? `The colour panels sample ${r.toFixed(1)}× coarser than the luminance: colour is placed at its own sampling and supplies the hue only, so this costs no detail.`
@@ -289,14 +436,21 @@ function ratioSentence(p) {
 async function loadEstimate() {
   const p = state.project, ticket = ++estimateVersion;
   estimateRevision = p?.revision ?? null;
-  if (!p || page !== 'import' || built(p, 'luminance') || !p.sets.some(s => s.stream !== 'colour' && s.inputs.length)) { $('#canvas-card').hidden = true; return; }
+  canvasEstimate = null;
+  if (!p || page !== 'import' || built(p, 'luminance') || !p.sets.some(s => s.stream !== 'colour' && s.inputs.length)) {
+    $('#canvas-card').hidden = true;
+    $('#build-both').dataset.blocked = $('#build-lum').dataset.blocked = '';
+    return;
+  }
   try {
     const e = await api(`canvas-estimate?id=${p.id}`);
     if (ticket !== estimateVersion) return;
+    canvasEstimate = e;
     $('#canvas-card').hidden = false;
     const lines = [];
     if (e.problem) lines.push(e.problem);
-    if (e.lower_bound) lines.push(`The canvas will be at least ${e.lower_bound.px.toLocaleString('en-US')} px across — the Moon at perigee at ${(e.finest.arcsec_px / e.canvas_scale).toFixed(3)} ″/px — so ${e.lower_bound.mpx.toLocaleString('en-US')} Mpx and ${e.lower_bound.gb} GB as 16-bit RGB. Panels overhang the limb, so the real canvas is larger.`);
+    if (e.native_panel) { buildCanvas = null; lines.push('The single luminance panel will be kept at its native size.'); }
+    else if (e.lower_bound) lines.push(`The canvas will be at least ${e.lower_bound.px.toLocaleString('en-US')} px across — the Moon at perigee at ${e.finest.arcsec_px.toFixed(3)} ″/px — so ${e.lower_bound.mpx.toLocaleString('en-US')} Mpx and ${e.lower_bound.gb} GB as 16-bit RGB. Panels overhang the limb, so the real canvas is larger.`);
     else if (!e.problem) lines.push('Enter the optics of the finest set to estimate the canvas size.');
     if (e.oversampled) lines.push(`The finest set's pixels are about ${e.oversampled.px_per_detail}× smaller than the finest detail it resolves: a canvas at ${e.oversampled.suggested_canvas_scale}× keeps that detail and is ${Math.round(1 / e.oversampled.suggested_canvas_scale ** 2)}× smaller.`);
     $('#canvas-estimate').textContent = lines.join(' ');
@@ -304,13 +458,13 @@ async function loadEstimate() {
     confirm.replaceChildren();
     const ask = e.needs_confirmation && !buildCanvas;
     if (ask || (e.oversampled && !buildCanvas)) {
-      const smaller = Math.min(1, e.oversampled ? e.oversampled.suggested_canvas_scale : Math.sqrt(e.threshold_mpx / e.lower_bound.mpx));
+      const smaller = Math.min(e.oversampled?.suggested_canvas_scale ?? 1, ask ? Math.sqrt(e.threshold_mpx / e.lower_bound.mpx) : 1);
       if (ask) confirm.append(h('p', {class: 'warning', text: `That is above the ${e.threshold_mpx} Mpx confirmed before building.`}),
         h('button', {class: 'btn', type: 'button', onclick: () => { buildCanvas = {max_canvas_mpx: Math.ceil(e.lower_bound.mpx * 1.6)}; loadEstimate(); }}, 'Build at full size'));
-      confirm.append(h('button', {class: 'btn', type: 'button', onclick: () => { buildCanvas = {canvas_scale: Math.round(smaller * 1000) / 1000}; loadEstimate(); }},
+      confirm.append(h('button', {class: 'btn', type: 'button', onclick: () => { buildCanvas = {canvas_scale: smaller}; loadEstimate(); }},
         `Use a smaller canvas (${smaller.toFixed(2)}×)`));
     }
-    if (buildCanvas) confirm.append(h('p', {class: 'hint', text: buildCanvas.canvas_scale ? `The canvas will be reduced to ${buildCanvas.canvas_scale}×.` : `Confirmed: up to ${buildCanvas.max_canvas_mpx} Mpx.`}),
+    if (buildCanvas) confirm.append(h('p', {class: 'hint', text: buildCanvas.canvas_scale ? `The canvas will be reduced to ${buildCanvas.canvas_scale.toFixed(2)}×.` : `Confirmed: up to ${buildCanvas.max_canvas_mpx} Mpx.`}),
       h('button', {class: 'btn small', type: 'button', onclick: () => { buildCanvas = null; loadEstimate(); }}, 'Undo'));
     confirm.hidden = !confirm.children.length;
     $('#build-both').dataset.blocked = $('#build-lum').dataset.blocked = ask ? 'yes' : '';
@@ -358,18 +512,20 @@ function renderBuild(p, job, busy) {
   const lStage = active === 'L' ? job.stage || 0 : -1;
   lCard.append(stageList(lPanels === 1 ? ['Check panel', 'Keep the native 16-bit TIFF'] : BUILDER, ls.mosaic ? 99 : Math.max(0, lStage - 1), lStage >= 1 ? lStage - 1 : null));
   if (ls.error) lCard.append(h('p', {class: 'set-error', text: ls.error}));
-  if (!ls.mosaic && lPanels) lCard.append(h('button', {class: 'btn', type: 'button', disabled: busy, onclick: () => build(['L'])}, ['failed', 'interrupted'].includes(ls.state) ? 'Restart luminance' : 'Build luminance'));
-  const cPanels = colourSet(p).inputs.length, placing = active === 'RGB';
+  if (!ls.mosaic && lPanels) lCard.append(h('button', {class: 'btn', type: 'button', disabled: busy, onclick: () => build([both ? 'RGB' : 'L'])}, ['failed', 'interrupted'].includes(ls.state) ? 'Restart luminance' : 'Build luminance'));
+  const cPanels = colourPanels(p), placing = active === 'RGB', fs = filterSets(p);
   const cCard = h('article', {class: 'card build-card'}, h('h2', {text: 'Colour'}),
     h('p', {class: 'hint', text: both ? 'The colour set is all the data: its mosaic is the colour too.'
       : cs.mosaic ? `${cs.summary?.text || 'Placed'}${cs.summary ? ` · ${cs.summary.placed} placed, ${cs.summary.rejected} left out` : ''}`
+      : fs.length && !hasColour(p) ? `Add panels to ${fs.filter(s => !s.inputs.length).map(s => s.label || s.id).join(' and ')}: filter colour needs all three.`
+      : fs.length ? `${fs.map(s => `${s.inputs.length} ${s.filter}`).join(' · ')} filter panels · each placed on its own onto the luminance`
       : cPanels ? `${cPanels} panels · placed one by one onto the luminance` : 'No colour panels: the mosaic stays grey.'}));
   // colour_place reports [i/n] per panel; its steps are shown in turn while it runs
   const step = placing ? Math.min(PLACING.length - 1, Math.floor((job.progress || 0) * PLACING.length)) : null;
   if (!both) cCard.append(stageList(PLACING, cs.mosaic ? 99 : placing ? step : 0, placing ? step : null));
   if (placing && job.title) cCard.append(h('p', {class: 'hint', text: job.title}));
   if (cs.error) cCard.append(h('p', {class: 'set-error', text: cs.error}));
-  if (!cs.mosaic && cPanels && !both) cCard.append(h('button', {class: 'btn', type: 'button', disabled: busy || !ls.mosaic, onclick: () => build(['RGB'])},
+  if (!cs.mosaic && hasColour(p) && !both) cCard.append(h('button', {class: 'btn', type: 'button', disabled: busy || !ls.mosaic, onclick: () => build(['RGB'])},
     ls.mosaic ? (cs.state === 'failed' ? 'Place colour again' : 'Place colour') : 'Build luminance first'));
   $('#build-cards').replaceChildren(lCard, cCard);
   const recovery = ['luminance', 'colour'].filter(n => ['interrupted', 'failed', 'missing'].includes(p[n].state));
@@ -388,13 +544,32 @@ function renderBuild(p, job, busy) {
 }
 
 async function build(sets) {
-  if (await action('build', {sets, ...(buildCanvas ? {canvas: buildCanvas} : {})})) showPage('build');
+  const p = state.project;
+  const buildsLuminance = !built(p, 'luminance') && p.sets.some(s => sets.includes(s.id) && s.stream !== 'colour');
+  if (buildsLuminance && !buildCanvas) {
+    try {
+      const e = (p.revision === estimateRevision && canvasEstimate) || await api(`canvas-estimate?id=${p.id}`);
+      if (state.project?.id !== p.id) return;
+      if (e.needs_confirmation && !buildCanvas) { showPage('import'); return; }
+    } catch (e) { message(e.message); return; }
+  }
+  const canvas = {canvas_scale: 1, ...(buildsLuminance ? buildCanvas : null)};
+  buildCanvas = null;
+  if (await action('build', {id: p.id, sets, canvas})) showPage('build');
+  else if (page === 'import') loadEstimate();
 }
 
 // ---------------------------------------------------------------- render
 
 function render() {
   const p = state.project, job = state.job, busy = job.state === 'running';
+  if ((p?.id ?? null) !== loadedProject) {
+    buildCanvas = null;
+    estimateRevision = null;
+    canvasEstimate = null;
+    ++estimateVersion;
+    $('#build-both').dataset.blocked = $('#build-lum').dataset.blocked = '';
+  }
   if (!chainSave.busy) chainSave.onState({saving: false, failed: chainSave.failed, retrying: chainSave.retrying});
   $('#export-open').disabled = !built(p, 'luminance') || busy;
   $('#atlas-open').disabled = !built(p, 'luminance') || busy;
@@ -402,11 +577,12 @@ function render() {
   $('#project-title').textContent = p.name; $('#project-location').textContent = p.folder;
   $('#canvas-project').textContent = p.name.toUpperCase();
   renderSets(p, busy);
-  $('#import-note').textContent = ratioSentence(p) || (colourSet(p).inputs.length ? 'Colour is placed panel by panel onto the luminance after it is built.' : 'Colour is optional. You can add it after building luminance.');
+  $('#import-note').textContent = ratioSentence(p) || (filterSets(p).length && !hasColour(p) ? 'Filter colour needs panels in all three sets: R, G and B.'
+    : colourPanels(p) ? 'Colour is placed panel by panel onto the luminance after it is built.' : 'Colour is optional. You can add it after building luminance.');
   const anyLum = p.sets.some(s => s.stream !== 'colour' && s.inputs.length), blocked = $('#build-both').dataset.blocked === 'yes';
-  $('#build-both').disabled = busy || importing || blocked || !anyLum || (built(p, 'luminance') && (built(p, 'colour') || !colourSet(p).inputs.length));
+  $('#build-both').disabled = busy || importing || blocked || !anyLum || (built(p, 'luminance') && (built(p, 'colour') || !hasColour(p)));
   $('#build-lum').disabled = busy || importing || blocked || !anyLum || built(p, 'luminance');
-  $('#build-lum').hidden = !colourSet(p).inputs.length || colourSet(p).stream === 'both';
+  $('#build-lum').hidden = !colourPanels(p) || colourSet(p).stream === 'both';
   renderBuild(p, job, busy);
   renderWorkspace(p, job, busy);
   loadedProject = p.id;
@@ -439,7 +615,7 @@ function renderWorkspace(p, job, busy) {
     : !p.view.l_visible ? 'Colour supplies lightness and hue while luminance is hidden.' : !p.view.rgb_visible || !m ? 'Luminance only; the colour chain is kept.'
     : 'Luminance supplies the lightness, colour the hue.';
   const single = colourSet(p).inputs.length === 1 && colourSet(p).stream === 'colour';
-  $('#match').disabled = busy || !ls.mosaic || !colourSet(p).inputs.length || colourSet(p).stream === 'both';
+  $('#match').disabled = busy || !ls.mosaic || !hasColour(p) || colourSet(p).stream === 'both';
   $('#match').textContent = m ? 'Place colour again' : 'Place colour';
   $('#manual-open').disabled = busy || !ls.mosaic || !single;
   $('#manual-open').title = single ? 'Click the same features on both images' : 'Control points place a single-image colour set';
@@ -454,12 +630,13 @@ function renderWorkspace(p, job, busy) {
   $('#match-chip').textContent = !m ? 'Colour not placed' : m.method === 'both' ? 'Colour from the same mosaic'
     : `${cs.summary?.text || `Match ${m.median.toFixed(2)} px · worst ${m.worst.toFixed(2)} px`}${checks?.measured ? ` · checked ${checks.median.toFixed(2)} px` : ''}`;
   $('#match-chip').classList.toggle('stale', stale);
-  $('#match-description').textContent = !m ? (colourSet(p).inputs.length ? 'Colour is placed once luminance is built.' : 'Add colour panels to colour the mosaic.')
-    : m.method === 'placement' ? `${m.inliers} of ${m.candidates} colour panels placed at ${m.scale.toFixed(3)}× the canvas pixel.`
+  const source = m?.source ?? (filterSets(p).length ? 'filters' : 'rgb');
+  $('#match-description').textContent = !m ? (hasColour(p) ? 'Colour is placed once luminance is built.' : 'Add colour panels to colour the mosaic.')
+    : m.method === 'placement' ? `${m.inliers} of ${m.candidates} ${source === 'filters' ? 'R, G and B filter' : 'colour'} panels placed at ${m.scale.toFixed(3)}× the canvas pixel.`
     : m.method === 'both' ? 'The colour set is the luminance too.'
     : 'One global match, from before per-panel placement: place colour again to fit each panel.';
   $('#match-explanation').textContent = !m ? 'Build both streams to measure how the colour sits on the luminance.' : m.method === 'both' ? 'Nothing is placed: one mosaic gives both.'
-    : `Each colour panel was found on the luminance and fitted with the simplest pose its own tiles support; every fourth tile was held out to measure the fit. ${m.warning || ''}${checks?.measured ? ` An independent check of ${checks.measured} patches measured a median offset of ${checks.median.toFixed(2)} px, worst ${checks.worst.toFixed(2)} px.` : ''}`;
+    : `Each colour panel was found on the luminance and fitted with the simplest pose its own tiles support; every fourth tile was held out to measure the fit. ${m.warning || ''}${channelSentence(m.channels)}${checks?.measured ? ` An independent check of ${checks.measured} patches measured a median offset of ${checks.median.toFixed(2)} px, worst ${checks.worst.toFixed(2)} px.` : ''}`;
   $('#coverage').value = p.geometry.coverage; $('#mirror').checked = p.geometry.mirror;
   if (document.activeElement !== $('#rotation')) $('#rotation').value = decimalText(Math.round(p.geometry.rotation * 100) / 100);
   const orient = p.orientation;
@@ -480,6 +657,7 @@ function renderWorkspace(p, job, busy) {
   const doc = chainSave.working, key = JSON.stringify(doc) + ':' + analysisVersion + ':' + !!m, active = document.activeElement;
   const typing = $('#chains').contains(active) && /INPUT|SELECT|TEXTAREA/.test(active.tagName);
   if (editor && key !== shownChain && !typing) { shownChain = key; editor.show(doc, analysis, {hasColour: !!m}); }
+  renderTemplateInfo();
   // what a preview's pixels depend on: not the revision, which a rename or a build note also moves
   if (previews && ls.mosaic) previews.render(hash(JSON.stringify([p.chain.protect_space, p.chain.chains, p.geometry,
     ls.mosaic, ls.started || 0, cs.mosaic, cs.revision || 0])));
@@ -495,12 +673,14 @@ function scheduleRefresh() {
 
 function loadAnalysis() {
   if (page !== 'edit' || !built(state.project, 'luminance')) return;
+  const id = state.project.id, ticket = ++analysisTicket;
+  const current = () => ticket === analysisTicket && page === 'edit' && state.project?.id === id && built(state.project, 'luminance');
   clearTimeout(analysisTimer);
   analysisTimer = setTimeout(async () => {
-    const ticket = ++analysisTicket;
+    if (!current()) return;
     try {
-      const a = await api(`analysis?id=${state.project.id}`);
-      if (ticket !== analysisTicket) return;           // a newer chain's readouts were asked for meanwhile
+      const a = await api(`analysis?id=${id}`);
+      if (!current()) return;
       analysis = a.blocks; analysisVersion++; render();
     } catch (e) { /* readouts wait for the statistics; a failure shows in the canvas */ }
   }, 250);
@@ -640,7 +820,7 @@ function toCanvas([x, y, w, hh]) {
 }
 
 async function poll() {
-  if (polling || importing) return;
+  if (polling || importing || quitting) return;
   polling = true;
   try {
     const old = state, next = await api('state');
@@ -670,18 +850,35 @@ async function openPlacement() {
   if (pop.hidden) return;
   const table = $('#placement-table');
   table.replaceChildren();
+  $('#channel-table')?.remove();
   if (!state.project.match || state.project.match.method !== 'placement') return;
   try {
     const r = await api(`placement?id=${state.project.id}`);
     if (!r.panels.length) return;
     table.append(h('caption', {text: `${r.summary.placed} placed, ${r.summary.rejected} left out · scale ${r.k.toFixed(3)}× (${r.scale_source}).${r.photometry?.notes?.length ? ' ' + r.photometry.notes.join(' ') : ''}`}),
-      h('thead', {}, h('tr', {}, ...['Panel', 'Placed', 'Pose', 'Tiles', 'Held out', 'Red / blue shift'].map(t => h('th', {scope: 'col', text: t})))),
+      h('thead', {}, h('tr', {}, ...['Panel', 'Placed', 'Pose', 'Tiles', 'Held out', r.source === 'filters' ? 'Filter' : 'Red / blue shift'].map(t => h('th', {scope: 'col', text: t})))),
       h('tbody', {}, ...r.panels.map(x => h('tr', {class: x.state === 'placed' ? '' : 'rejected'},
         h('th', {scope: 'row', text: x.name}), h('td', {text: x.state === 'placed' ? 'yes' : `no: ${x.reason}`}),
         h('td', {text: x.model || '—'}), h('td', {text: x.tiles ?? '—'}),
         h('td', {text: typeof x.held_out_rms === 'number' ? `${x.held_out_rms.toFixed(2)} px` : '—'}),
-        h('td', {class: 'why', text: `R ${x.rgb_shift.r}; B ${x.rgb_shift.b}`})))));
+        h('td', {class: 'why', text: x.filter ? `${x.filter}, placed on its own` : `R ${x.rgb_shift.r}; B ${x.rgb_shift.b}`})))));
+    if (r.channels) table.after(h('table', {id: 'channel-table'},
+      h('caption', {text: 'The channels against each other and the luminance, measured independently on textured tiles.'}),
+      h('thead', {}, h('tr', {}, ...['Channels', 'Tiles', 'Median', '95 %', 'Worst', 'Systematic'].map(t => h('th', {scope: 'col', text: t})))),
+      h('tbody', {}, ...PAIRS.filter(k => r.channels[k]).map(k => { const c = r.channels[k];
+        return h('tr', {}, h('th', {scope: 'row', text: k}), h('td', {text: c.tiles}),
+          ...(c.median_px === undefined ? [h('td', {colspan: 4, text: 'too few textured tiles'})]
+            : [c.median_px, c.p95_px, c.worst_px, Math.hypot(...c.systematic_px)].map(v => h('td', {text: `${v.toFixed(2)} px`})))); }))));
   } catch (e) { message(e.message); }
+}
+
+// the independent channel check: each channel against the others and against the luminance (colour_place.py)
+function channelSentence(channels) {
+  if (!channels) return '';
+  const known = PAIRS.filter(k => channels[k]?.median_px !== undefined);
+  if (!known.length) return '';
+  const worst = Math.max(...known.map(k => Math.hypot(...channels[k].systematic_px)));
+  return ` Channel check: ${known.map(k => `${k} ${channels[k].median_px.toFixed(2)} px`).join(' · ')}; systematic offsets at most ${worst.toFixed(2)} px.`;
 }
 
 // ---------------------------------------------------------------- wiring
@@ -690,13 +887,35 @@ function wire() {
   $$('[data-page]').forEach(b => { b.onclick = () => showPage(b.dataset.page); });
   $('#home').onclick = () => showPage('projects');
   $('#close-project').onclick = async () => { if (await action('close')) showPage('import'); };
-  $('#create').onclick = async () => { if (await action('new', {folder: $('#project-folder').value, name: $('#project-name').value})) showPage('import'); };
-  $('#project-folder-browse').onclick = () => browse('save', $('#project-folder'), `${$('#project-name').value || 'Untitled Moon'}.lunarmosaic`);
+  $('#quit').onclick = quit;
+  $('#create').onclick = async () => {
+    if (!await action('new', {folder: $('#project-folder').value, name: projectName(), template: $('#project-template').value || undefined})) return;
+    $('#project-name').value = ''; $('#project-folder').value = $('#project-folder').dataset.auto = ''; $('#project-template').value = '';
+    showPage('import');
+  };
+  $('#project-name').addEventListener('input', suggestFolder);
+  $('#project-folder-browse').onclick = () => browse('save', $('#project-folder'), `${fileName(projectName()) || 'Untitled Moon'}.lunarmosaic`,
+    settings.projects_folder_available ? settings.projects_folder : '');
+  $('#default-folder-change').onclick = changeDefaultFolder;
+  $('#template-apply').onclick = applyTemplate;
+  $('#template-save').onclick = saveTemplate;
+  $('#template-delete').onclick = deleteTemplate;
+  $('#template-select').onchange = renderTemplateInfo;
+  $('#template-fit').onchange = renderTemplateInfo;
+  $('#template-name').addEventListener('input', renderTemplateInfo);
+  $('#template-name').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveTemplate(); } });
   $('#open-project').onclick = async () => { if (await action('open', {folder: $('#open-folder').value})) showPage(landingPage()); };
   $('#open-folder-browse').onclick = () => browse('folder', $('#open-folder'));
   $('#recent-clear').onclick = async () => { if (await action('recent-clear')) loadRecent(); };
   $('#add-lum-set').onclick = () => mutate('sets', {op: 'create', set: {stream: 'luminance'}}).catch(e => message(e.message));
   $('#colour-both').onchange = () => mutate('sets', {op: 'update', set: {id: 'RGB', stream: $('#colour-both').checked ? 'both' : 'colour'}}).then(loadEstimate).catch(e => { message(e.message); render(); });
+  $('#colour-filters').onchange = async () => {
+    const on = $('#colour-filters').checked, p = state.project;
+    const dropped = on ? colourSet(p).inputs.length : filterSets(p).reduce((n, s) => n + s.inputs.length, 0);
+    if (dropped && !confirm(on ? `Use R, G and B filter sets? The ${dropped} panels of the colour set are removed from it (the files stay where they are).`
+                                : `Use one RGB set? The R, G and B sets and their ${dropped} panels are removed from the project (the files stay where they are).`)) { render(); return; }
+    mutate('sets', {op: 'colour-mode', mode: on ? 'filters' : 'rgb'}).then(loadEstimate).catch(e => { message(e.message); render(); });
+  };
   $('#build-both').onclick = () => build(['L', 'RGB']);
   $('#build-lum').onclick = () => build(['L']);
   $('#cancel-job').onclick = () => action('cancel');

@@ -11,12 +11,15 @@ a = Analysis(
     pathex=[ROOT, MOSAIC, ATLAS],
     datas=[
         (os.path.join(MOSAIC, 'ui'), 'mosaic/ui'),
-        (os.path.join(ATLAS, 'viewer'), 'moon_atlas/viewer'),
-        (os.path.join(ATLAS, 'fonts'), 'moon_atlas/fonts'),
+        # atlas_view and atlas_paths look next to their own module, which is the bundle's top folder once frozen
+        (os.path.join(ATLAS, 'viewer'), 'viewer'),
+        (os.path.join(ATLAS, 'fonts'), 'fonts'),
     ],
     hiddenimports=['app', 'project', 'lrgb', 'chain', 'blocks', 'filters', 'measurements', 'mosaic_common',
                    'atlas_view', 'atlas_app', 'atlas_closeup', 'atlas_ephem', 'atlas_geo', 'atlas_names',
-                   'atlas_quality', 'atlas_render', 'atlas_paths', 'tool_settings'],
+                   'atlas_quality', 'atlas_render', 'atlas_paths', 'tool_settings',
+                   # run as child processes through launcher.py --script
+                   'mosaic_builder', 'colour_place', 'orient', 'lunaratlas'],
     excludes=['tkinter', 'matplotlib', 'scipy', 'pandas', 'IPython', 'pytest', 'unittest.mock'],
     noarchive=False,
 )

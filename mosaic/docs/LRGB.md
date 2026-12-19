@@ -12,7 +12,9 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    once on opening; the original file is kept as `project.v<N>.json`, and what changed is listed once in the
    workspace.
 2. **Import the panel sets.** The luminance stream takes any number of sets — one per camera and optical setup —
-   and the colour stream one RGB set. Per set: a name, the optics (pixel size, focal length, Barlow, aperture) and
+   and the colour stream one RGB set, or, from a mono camera, three filter sets: **Mono camera with filters** gives
+   one set each for R, G and B, combined into the colour. Any mono set can be the luminance (an L, R or IR filter);
+   the same folder may also be a filter set (R as luminance and as red). Per set: a name, the optics (pixel size, focal length, Barlow, aperture) and
    its panels. A local folder path references the originals without copying them; the browser's folder picker
    copies the images into the project's `sources/`. TIFF, PNG and JPEG are read (8- or 16-bit, mono or RGB); FITS
    is not. Unreadable or unsuitable files are listed with the reason.
@@ -21,7 +23,8 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    - The page states the colour/luminance sampling in words ("The colour panels sample 2.0× coarser than the
      luminance") and a lower bound for the canvas: the Moon at perigee at the finest set's scale. Above 400 Mpx the
      build waits for a confirmed size or a smaller canvas; when the finest set's pixels are much smaller than the
-     detail it resolves, a smaller canvas that keeps all of it is offered.
+     detail it resolves, a smaller canvas that keeps all of it is offered. A single luminance panel is kept at
+     its native size and pixel scale.
    - A colour set that is all the data can feed both streams ("build them as the luminance too").
 3. **Build.** The luminance sets build into one mosaic on the finest set's pixel grid, in the builder's nine steps.
    Where sets overlap, tiers ordered by measured resolution decide: the best-resolving set wins wherever it has
@@ -29,8 +32,18 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    the luminance: each panel is found (globally, then on tiles), given the simplest pose its held-out tiles
    justify (similarity, affine or a cubic warp), corrected for a sub-pixel red/blue shift when two estimators
    agree, matched in brightness, and blended into a colour canvas at the colour data's own sampling.
+   Filter panels are placed the same way, each on its own: R, G and B are each registered to the luminance, so they
+   register to each other through it, atmospheric dispersion included, with no RGB shift to correct. Brightness is
+   matched within each filter, each filter fills its channel (colour where all three cover), and the filters are
+   balanced to equal medians on the lit disk, a neutral start for white balance in the colour chain. From then on
+   the combined RGB is one colour layer, edited by the colour chain apart from the luminance.
 4. **Check the match.** The status chip reads, for example, "Match 0.28 px · worst 0.80 px · checked 0.07 px": held-out
-   tile residuals in canvas pixels, then an independent check of overlapping patches. Its popover lists every
+   tile residuals in canvas pixels, then an independent check of overlapping patches. Every placement also checks
+   the channels independently: textured tiles of the colour canvas, R against G, B against G, and each channel and
+   their mean against the luminance — median, 95th percentile, worst and the systematic (median) offset per pair,
+   listed in the popover. A systematic offset is a misregistration; scattered per-tile offsets are noise.
+   Sub-pixel shifts are measured with phase correlation to a pixel, then ECC (an intensity fit, blind to gain and
+   offset between filters): OpenCV's own sub-pixel peak reports about half of a 0.4 px shift on sharp detail. Its popover lists every
    colour panel: placed or the reason not, pose model, tiles, held-out residual, and the red/blue decision. The
    `errors` view marks the measured places; the red/cyan `overlay` view is for inspection at 1:1. **Place colour
    again** re-runs the placement; a single-image colour set can instead be placed from three or more control
@@ -62,6 +75,17 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    image or one layer on the same canvas. Every block runs at full resolution. The chain can be saved as a file —
    for another project, or for `lunar_finish.py --chain` — and loaded into a project, which keeps its own
    previews.
+9. **Templates.** In the workspace, **Save the blocks below as a template** keeps the luminance, colour and final
+   chains, the merge strength and the space protection under a name, with the pixel scale (″/px) of the mosaic
+   they were made on. **Apply template** replaces the project's blocks with a template's (Undo is offered), and a
+   new project can start with one. With *Fit the sizes to this mosaic's pixel scale*, a template follows the
+   scale so that the same detail on the Moon is treated. On all three chains, fitting multiplies unsharp-mask
+   radius, Gaussian blur sigma, the synthetic PSF's Airy radius, dering radius, chroma blur and limb fades by
+   template scale ÷ mosaic scale. Wavelet layers move by log₂ of that ratio, so a 2× Barlow moves each bias one
+   layer coarser. Amounts and strengths keep their values. The fit uses the scale of the built luminance canvas.
+   A template chosen before the build is fitted when the canvas is ready, unless you edit the chain first.
+   A canvas without an absolute pixel scale uses the template as saved. Templates omit preview and white-balance
+   reference rectangles because those belong to one image.
 
 Edits save themselves 300 ms after the last change, each with the project revision it was made on. If another
 window changed the project meanwhile, or the connection drops, the edit stays on screen and is sent again, and the
@@ -70,15 +94,17 @@ until the next edit.
 
 ## Project contract
 
-`project.json` (schema 4) holds the sets (`L`, `RGB`, then `s2`, `s3`… for further luminance sets, each with its
-stream, name, inputs, optics and any measured scale), the build state of each stream, the colour placement, the
+`project.json` (schema 4) holds the sets (`L`, `RGB`, then `s2`, `s3`… for further luminance sets, and `R`, `G`, `B`
+— colour sets with `filter` — when the colour comes from filters, the `RGB` set then empty; each with its stream,
+name, inputs, optics and any measured scale), the build state of each stream, the colour placement, the
 geometry (rotation, mirror, coverage) and view (layer visibility), the chain (`protect_space`, the chains, the
 preview rectangles) and the migration notes. Saves are atomic and a process lease keeps a second process out; a
 stale browser revision cannot overwrite newer edits. No credentials are stored.
 
 `derived/L.tif` is the luminance mosaic, with the builder's layout, label, contribution and set reports beside it.
 Each successful colour placement writes an immutable generation-specific `derived/colour_canvas.<generation>.tif`
-(16-bit RGBA, alpha = coverage) and matching `colour_place.<generation>.json`; `project.json` atomically selects
+(16-bit RGBA, alpha = coverage) and matching `colour_place.<generation>.json` (with `source` rgb or filters, each
+filter panel's `filter`, the filter balance and the channel check); `project.json` atomically selects
 the complete pair. Original files are never written. Direct source paths must still exist to rebuild; finished mosaics
 can be edited and exported after the panels have moved. Completed builds are reused on reopening; an interrupted
 build restarts from its first step (there is no resume from intermediate stages yet).
@@ -90,6 +116,8 @@ python3 lunarmosaic.py new Moon.lunarmosaic --name 'My Moon' \
     --luminance /data/ir --optics 2.9,2000 --label 'C14 + IR' \
     --luminance /data/wide --optics 2.9,1000 \
     --colour /data/rgb --optics 3.76,1000
+python3 lunarmosaic.py new Mono.lunarmosaic --luminance /data/L --red /data/R --green /data/G --blue /data/B
+python3 lunarmosaic.py colour Moon.lunarmosaic --red /data/R --green /data/G --blue /data/B   # before colour is placed
 python3 lunarmosaic.py scales Moon.lunarmosaic             # sets without optics: measure, then --confirm
 python3 lunarmosaic.py build Moon.lunarmosaic              # luminance, then the colour placed onto it
 python3 lunarmosaic.py check-match Moon.lunarmosaic
@@ -102,7 +130,8 @@ python3 lunarmosaic.py status Moon.lunarmosaic
 ```
 
 Each `--optics` (pixel µm, focal mm, then optionally Barlow and aperture mm; `"2,9;2000"` also works) and `--label`
-belongs to the `--luminance` or `--colour` group before it. `build` accepts `--max-canvas-mpx` and `--canvas-scale`
+belongs to the `--luminance`, `--colour`, `--red`, `--green` or `--blue` group before it. Filter colour needs all
+three filters; `colour` replaces the colour panels of an existing project (RGB or filters) until colour is placed. `build` accepts `--max-canvas-mpx` and `--canvas-scale`
 as confirmed on the import page. Results print as JSON; a build shows its steps as it runs. Every option is in
 [COMMANDS.md](COMMANDS.md). Close a project in the interface before changing it from another process.
 
@@ -141,6 +170,11 @@ each was last opened, in `~/.lunarmosaic/recent-projects.json`, and reads curren
 without opening them for writing. No photos, credentials or observing-site fields are copied into it. **Clear
 history** removes only these references; `--no-history` disables it and `--history-file PATH` moves it. The
 processing commands keep no history.
+
+Templates are files in `~/.lunarmosaic/templates/`, one JSON file each, and can be copied to another computer.
+`~/.lunarmosaic/settings.json` holds the default folder for new projects, set on the start page: typing a project
+name then proposes `<default folder>/<name>.lunarmosaic` as the project folder, until the folder box is edited by
+hand. `--settings-folder PATH` moves both; `lunarmosaic.py new --template NAME` starts a project with a template.
 
 ## Layers
 

@@ -302,8 +302,7 @@ def run(args, pv, stg):
     except (OSError, ValueError) as e:
         sys.exit(f"--chain {chain_file}: {e}")
     if write_chain:
-        chain.dump(doc, write_chain)
-        print(f"      chain written to {write_chain}", flush=True)
+        chain.dump(doc, stg.path(write_chain))
         if not args.output:
             return 0
     try:
@@ -659,11 +658,15 @@ def main():
         ap.error("--record needs an output: add -o")
     if args.output and os.path.splitext(args.output)[1].lower() not in (".tif", ".tiff"):
         sys.exit(f"-o {args.output}: the output is a 16-bit TIFF, use a .tif name")
-    planned = [args.output, args.record, args.record_vertical]
+    planned = [v for v in (args.output, args.record, args.record_vertical, args.write_chain) if v]
     if args.display_tif and args.output:
         planned.append(os.path.splitext(os.path.abspath(args.output))[0] + "_display.tif")
-    mc.check_outputs(planned, [args.input])
     stg = mc.Staging()                   # outputs appear only when the run succeeds
+    inputs = [args.input] + ([args.chain] if args.chain else [])
+    try:
+        mc.check_outputs(planned + [stg.path(v) for v in planned], inputs)
+    except ValueError as e:
+        ap.error(str(e))
     outputs = mb.open_recorders(stg, args)
     finals = {id(rec): p for (rec, _), p in zip(outputs, [p for p in (args.record, args.record_vertical) if p])}
     land = [st for _, st in outputs if st.fmt == "landscape"]
@@ -692,6 +695,8 @@ def main():
                 print(f"movie ({rec.W}×{rec.H}): {os.path.abspath(finals[id(rec)])} · {secs:.1f} s", flush=True)
         if code == 0:
             stg.publish()
+            if args.write_chain:
+                print(f"      chain written to {args.write_chain}", flush=True)
         else:
             stg.discard()
     pv.exit(code or 0)

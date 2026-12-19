@@ -48,6 +48,8 @@ mosaic, each with its own pose, checked on tiles it was not fitted on. Edit the 
 reproduce PixInsight (à-trous wavelets, ColorCalibration), Photoshop (Unsharp Mask, Levels, Curves) and
 LuckyStackWorker (deconvolution), and judge them in named previews at 1:1. Export the combined image or each layer
 as 16-bit TIFF/PNG or 8-bit JPEG, and the chain itself, which `lunar_finish.py --chain` also runs.
+Save your usual blocks as a template and apply it to the next mosaic: its radii and wavelet layers follow the
+mosaic's pixel scale, so one template serves different cameras and Barlows.
 
 Everything runs locally in your browser, on LunarAtlas's bundled theme and fonts; no separate LunarAtlas
 installation is needed. Edits save themselves; original panels and built mosaics stay untouched. Every step is also

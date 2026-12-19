@@ -40,7 +40,7 @@ Every command also explains itself: `python3 <command> --help`.
   preview_style.py           the "Observatory" look of window and movies  [module]
   lunar_finish.py            phase 2: optional wavelets, highlights, lunar colour, contrast, optional unsharp mask, north up
                              (or any chain file, --chain)
-  colour_place.py            colour panels placed one by one onto a luminance mosaic
+  colour_place.py            colour panels (RGB, or mono R, G and B filter sets) placed one by one onto a luminance mosaic
   app.py, lrgb.py, project.py, ui/   the LRGB application (run as <LunarMosaic>/lunarmosaic.py)  [modules]
   chain.py, blocks.py, filters.py, measurements.py, deconv.py   the chain engine and its blocks  [modules]
   block_catalog.py, alignment.py, orient.py, recent.py          application support  [modules]

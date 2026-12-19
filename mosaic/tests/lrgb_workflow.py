@@ -1,6 +1,8 @@
 """Behaviour checks for the LRGB workflow, using known mixed-scale lunar-like detail."""
 import copy
+from datetime import datetime, timezone
 import hashlib
+from http.cookiejar import CookieJar
 import json
 from pathlib import Path
 import shutil
@@ -25,6 +27,7 @@ from app import Application, start_server
 from alignment import measure
 from recent import RecentProjects
 import orient
+from atlas_app import App as AtlasApp
 from atlas_geo import Geometry, NoUsableLimb, similarity as atlas_similarity
 if __package__:
     from .synthetic import detail, lunar_disk
@@ -84,6 +87,42 @@ class Workflow(unittest.TestCase):
         self.assertEqual(p.stream('colour')['width'], 640)
         self.assertIsNotNone(p.match)
         self.assertEqual(before, [hashlib.sha256(x.read_bytes()).digest() for x in (self.lp,self.cp)])
+
+    def test_unbuild_luminance_replaces_its_colour_and_ignores_old_sidecars(self):
+        self.built()
+        p = self.app.project
+        old_colour = p.stream('colour')['mosaic']
+        self.assertEqual(p.match['source'], 'rgb')
+        p.unbuild('luminance')
+        p.save()
+        self.app.scene = None
+        self.assertEqual(p.stream('colour'), dict(state='ready', mosaic=None, error=None))
+        self.assertIsNone(p.match)
+        sidecars = [p.path('derived/L' + s) for s in ('_labels.png', '_layout.json', '_sets.json')]
+        cv2.imwrite(str(sidecars[0]), np.full(self.l.shape, 65535, dtype=np.uint16))
+        sidecars[1].write_text(json.dumps(dict(panels=list(range(12)), rms_px=.2)))
+        sidecars[2].write_text('{}')
+        optics = dict(pixel_um=3, focal_mm=1500, aperture_mm=50)
+        self.app.inputs('L', [str(self.lp)], optics)
+        self.app.inputs('RGB', [str(self.cp)], optics)
+        estimate = self.app.canvas_estimate(p.feeding('luminance'), {'L': p.input_paths('L')}, p.stream('luminance'))
+        self.assertTrue(estimate['native_panel'])
+        self.assertNotIn('oversampled', estimate)
+        self.assertEqual(self.app.build(['L', 'RGB'], {'canvas_scale': .6}), {'L': 'built', 'RGB': 'built'})
+        st = p.stream('luminance')
+        self.assertEqual((st['canvas_scale'], st['width'], st['height']), (1, 640, 640))
+        self.assertAlmostEqual(st['canvas_arcsec_px'], 206.265 * 3 / 1500)
+        self.assertEqual(st['build_facts']['placed'], 1)
+        self.assertIsNone(st['sets_report'])
+        self.assertTrue(all(not path.exists() for path in sidecars))
+        self.assertNotEqual(p.stream('colour')['mosaic'], old_colour)
+        self.assertAlmostEqual(p.match['scale_prior'], 1.0)
+        self.assertNotIn('L', self.app.get_scene().covered)
+        self.app.close()
+        p.path(st['mosaic']).unlink()
+        restored = Project.open(p.folder)
+        self.assertEqual(restored.stream('luminance')['state'], 'missing')
+        self.assertEqual(restored.stream('colour'), dict(state='ready', mosaic=None, error=None))
 
     def legacy(self,version,edits):
         """Rewrite the open project's file in its schema-1–3 shape (sets by key, a global match, flat edits)."""
@@ -162,11 +201,16 @@ class Workflow(unittest.TestCase):
         edits=dict(DEFAULT_EDITS,wavelets=[1.5,.5,0,0],wavelet_kernel='b3',usm_amount=.4,
                    usm_radius=1.3,usm_threshold=.005,rotation=19,mirror=True,smoothing=3)
         m,size,_=scene.geometry(edits,factor=.5)
-        expected,_=render(scene,m,size,edits)
+        expected,info=render(scene,m,size,edits)
         out=self.root/'sharpened.tif';export(scene,out,edits,factor=.5)
         actual=Image(out).pixels(Image(out).raw)
-        self.assertLess(float(np.mean(np.abs(actual-expected))),.0003)
-        self.assertLess(float(np.max(np.abs(actual-expected))),.007)
+        # where the turned canvas has no data the export fills in the sky it sampled (background_from_render);
+        # the render leaves it empty, so the two are compared on the covered part
+        covered=info['coverage']>.5
+        self.assertGreater(float(covered.mean()),.5)
+        self.assertLess(float(np.mean(np.abs(actual-expected)[covered])),.0003)
+        self.assertLess(float(np.max(np.abs(actual-expected)[covered])),.007)
+        self.assertLess(float(np.ptp(actual[~covered],axis=0).max()),1e-6)      # one fill colour, no tile seams
         original,_=render(scene,m,size,dict(DEFAULT_EDITS,rotation=19,mirror=True))
         self.assertGreater(float(np.mean(np.abs(actual-original))),.001)
         # the sharpening blocks report what they did to the fine detail (/api/analysis)
@@ -196,6 +240,20 @@ class Workflow(unittest.TestCase):
         with patch.object(orient,'locate',side_effect=NoUsableLimb('no limb')):
             with self.assertRaises(ValueError):orient.solve(self.app.project,log=lambda s:None)
         self.assertEqual(self.app.project.data['geometry'],before)
+
+    def test_north_up_uses_capture_time_from_a_set_feeding_both(self):
+        p = self.app.project
+        p.set('L')['inputs'] = []
+        dated = self.cp.rename(self.root/'2026-08-24-2154_0-RGB.tif')
+        self.app.inputs('RGB', [str(dated)])
+        self.app.sets_op(dict(op='update', set=dict(id='RGB', stream='both')))
+        self.assertEqual(self.app.build(['RGB']), {'L': 'built', 'RGB': 'built'})
+        expected = datetime(2026, 8, 24, 21, 54, tzinfo=timezone.utc)
+        a, t = atlas_similarity(320, 320, 200, 37, False)
+        with patch.object(orient, 'locate', return_value=(Geometry(0, 0, a, t), dict(matches=24, rms_px=.3))) as locate:
+            result = orient.solve(p)
+        self.assertEqual(locate.call_args.kwargs['when'], expected)
+        self.assertEqual(result['capture_utc'], expected.isoformat())
 
     def test_native_tiff_byte_order_planar_and_white_zero(self):
         pixels=np.round(self.l*65535).astype(np.uint16)
@@ -260,14 +318,15 @@ class Workflow(unittest.TestCase):
         scene = self.built()
         edits = dict(DEFAULT_EDITS,rotation=17,smoothing=4,saturation=1.7)
         matrix,size,_=scene.geometry(edits)
-        expected,_=render(scene,matrix,size,edits)
+        expected,info=render(scene,matrix,size,edits)
+        covered=info['coverage']>.5                       # outside it the export fills in the sampled sky
         for ext in ('tif','png'):
             path=self.root/f'export.{ext}'
             export(scene,path,edits)
             decoded=Image(path).pixels(Image(path).raw)
             self.assertEqual(decoded.shape,expected.shape)
-            self.assertLess(float(np.mean(np.abs(decoded-expected))),.00025)
-            self.assertLess(float(np.max(np.abs(decoded[250:260]-expected[250:260]))),.003)
+            self.assertLess(float(np.mean(np.abs(decoded-expected)[covered])),.00025)
+            self.assertLess(float(np.max(np.abs(decoded[250:260]-expected[250:260])[covered[250:260]])),.003)
 
     def test_cancel_does_not_publish_or_overwrite(self):
         scene=self.built();out=self.root/'cancel.tif'
@@ -473,9 +532,14 @@ class Workflow(unittest.TestCase):
         acquired=self.app.lock.acquire(timeout=.3)
         if acquired:self.app.lock.release()
         self.assertTrue(acquired, 'the upload body should be read without the application lock')
+        self.app.last_request -= self.app.session_idle_seconds + 1
+        self.assertFalse(self.app.expire_idle_project())
         release.set();worker.join(5)
         self.assertFalse(worker.is_alive());self.assertEqual(h.reply[1],200)
         self.assertEqual(len(self.app.project.set('L')['inputs']),1)
+        self.assertFalse(self.app.expire_idle_project())
+        self.app.last_request -= self.app.session_idle_seconds + 1
+        self.assertTrue(self.app.expire_idle_project())
 
     def test_failed_colour_publication_keeps_the_previous_canvas_report_pair(self):
         self.built(); p=self.app.project
@@ -521,6 +585,74 @@ class Workflow(unittest.TestCase):
         pixels,info=self.app.get_scene().preview(restored.chain_doc(),restored.data['geometry'],restored.layers)
         self.assertEqual((info['width'],info['height']),(640,640))
         self.assertLess(np.ptp(pixels,axis=2).max(),.001)
+
+    def test_refused_changes_leave_the_project_and_scene_intact(self):
+        self.assertEqual(self.app.build(['L']), {'L': 'built'})
+        p = self.app.project
+        scene = self.app.get_scene()
+        before = p.public()
+
+        class Request:
+            def __init__(self, path, data):
+                self.path, self.data = path, data
+
+            def body(self):
+                return dict(id=p.data['id'], revision=p.data['revision'], **self.data)
+
+            def json(self, body, status=200):
+                self.reply = status, body
+
+        def post(operation, status, **data):
+            path = '/api/' + operation
+            req = Request(path, data)
+            self.app.post(req, path.split('?')[0])
+            self.assertEqual(req.reply[0], status, req.reply[1])
+            return req.reply[1]
+
+        for streams in (['luminance', 'colour'], ['luminance', 'luminance'], ['luminance', 'other']):
+            post('unbuild', 400, streams=streams)
+        post('geometry', 400, geometry=dict(coverage='common'), view=dict(l_visible=False))
+        post('geometry', 400, geometry=dict(rotation=60), view=dict(l_visible=0))
+        self.assertEqual(p.public(), before)
+        self.assertIs(self.app.scene, scene)
+        self.assertEqual(Project.open(p.folder).public(), before)
+        self.legacy_colour(self.rgb)
+        p.match['matrix'][0][2] = 10000
+        self.app.scene = None
+        p.save()
+        before = p.public()
+        refused = post('geometry', 400, geometry=dict(coverage='common'), view=dict(l_visible=False))
+        self.assertIn('No usable common rectangle', refused['error'])
+        self.assertEqual(p.public(), before)
+        post('unbuild', 200, streams=['luminance', 'colour'])
+        self.assertIsNone(self.app.scene)
+        self.assertIsNone(p.stream('colour')['mosaic'])
+        post('sets', 200, op='colour-mode', mode='filters')
+        before = p.public()
+        post('sets', 400, op='update', set=dict(id='RGB', stream='both', label='New label'))
+        post('inputs', 400, set='RGB', paths=[str(self.cp)])
+        post(f'upload?id={p.data["id"]}&set=RGB&name=rgb.tif', 400)
+        self.assertEqual(p.public(), before)
+        self.assertEqual(Project.open(p.folder).public(), before)
+
+    def test_vendored_atlas_app_get_and_post_with_a_launcher_cookie(self):
+        atlas = AtlasApp(str(self.root), lambda _: None)
+        srv = start_server(0, app=atlas, log=lambda _: None)
+        atlas.server = srv
+        worker = threading.Thread(target=srv.serve_forever, daemon=True)
+        worker.start()
+        client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(CookieJar()))
+        try:
+            with client.open(srv.url('/app', secret=True), timeout=5) as r:
+                self.assertIn(b'Set-Cookie', r.headers.as_bytes())
+            with client.open(srv.url('/app'), timeout=5) as r:
+                self.assertIn(b'LunarAtlas', r.read())
+            with client.open(srv.url('/app/focus'), data=b'{}', timeout=5) as r:
+                self.assertEqual(json.load(r), {'window': False})
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            worker.join()
 
     def test_http_auth_stale_edits_and_native_viewport(self):
         self.built()

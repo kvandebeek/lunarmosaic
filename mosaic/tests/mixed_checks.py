@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 import tifffile
 
+import chain
 import measurements as ms
 import mosaic_common as mc
 import mosaic_stages as mst
@@ -315,11 +316,16 @@ class Application(unittest.TestCase):
         self.assertEqual(estimate['lower_bound']['px'], round(side))
         self.assertFalse(estimate['needs_confirmation'])
         # the size cap, confirmed with the build, stops it before blending
-        self.assertEqual(app.build(['L'], dict(max_canvas_mpx=1.0)), {'L': 'failed'})
+        self.assertEqual(app.build(['L'], dict(canvas_scale=.75, max_canvas_mpx=1.0)), {'L': 'failed'})
         self.assertIn('above the confirmed 1 Mpx', p.stream('luminance')['error'])
-        p.stream('luminance').update(state='ready', error=None, max_canvas_mpx=None)
+        retry = app.canvas_estimate(p.feeding('luminance'), {x['id']: p.input_paths(x['id']) for x in p.feeding('luminance')},
+                                    p.stream('luminance'))
+        self.assertEqual((retry['canvas_scale'], retry['max_canvas_mpx'], retry['lower_bound']),
+                         (1, None, estimate['lower_bound']))
         self.assertEqual(app.build(['L']), {'L': 'built'})
         st = p.stream('luminance')
+        self.assertEqual(st['canvas_scale'], 1)
+        self.assertNotIn('max_canvas_mpx', st)
         self.assertEqual((st['mosaic'], st['sets_report']), ('derived/L.tif', 'derived/L_sets.json'))
         self.assertAlmostEqual(st['canvas_arcsec_px'], 206.265 * 2.9 / 2000, places=6)
         report = json.loads(p.path(st['sets_report']).read_text())
@@ -341,6 +347,15 @@ class Application(unittest.TestCase):
         public = p.public()
         self.assertEqual((public['luminance']['state'], public['luminance']['mosaic']), ('built', 'derived/L.tif'))
         self.assertEqual(len(public['sets']), 3)
+        native_scale = st['canvas_arcsec_px']
+        p.unbuild('luminance')
+        template = chain.empty()
+        template['chains']['luminance'].append(chain.entry('unsharp_mask', {'radius': 4}))
+        app.apply_template(dict(name='Finish', chain=template, arcsec_px=native_scale))
+        self.assertTrue(p.data['template']['pending'])
+        self.assertEqual(app.build(['L'], {'canvas_scale': .5}), {'L': 'built'})
+        self.assertAlmostEqual(p.data['template']['fitted_to'], 2 * native_scale)
+        self.assertEqual(p.chain_doc()['chains']['luminance'][0]['params']['radius'], 2.0)
 
 
 class SingleScale(unittest.TestCase):

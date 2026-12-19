@@ -22,7 +22,8 @@ import cv2
 import numpy as np
 import tifffile
 import chain
-import tool_settings
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import tool_settings  # noqa: E402
 
 # Single source of truth for the JPEG ceiling: the server enforces it in Scene.export(),
 # and /api/export-preview publishes it so the UI can warn before the click.
@@ -612,7 +613,6 @@ class Scene:
             progress('render', None, 0, total)
 
         def tile(ty, tx):
-            nonlocal completed
             th, tw = min(t, h-ty), min(t, w-tx)
             U = r*(ox+tx)+np.arange(r*tw, dtype=np.float64)
             V = r*(oy+ty)+np.arange(r*th, dtype=np.float64)

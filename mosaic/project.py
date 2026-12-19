@@ -1,7 +1,8 @@
 """Durable, versioned LRGB project (schema 4); source images are never edited.
 
 Schema 4 (plan §4.6): a list of panel sets, each feeding a stream — any number of luminance sets, built jointly
-into one luminance mosaic on the finest set's grid (phase 5), and the colour set; the build state of each stream;
+into one luminance mosaic on the finest set's grid (phase 5), and the colour: one RGB set, or three mono filter sets
+(R, G, B), each placed panel by panel onto the luminance and combined into one colour image; the build state of each stream;
 geometry (rotation, mirror, coverage) and view (layer visibility) kept apart from the editing chain, which the
 interface edits block by block (phase 7). A schema-3 project's flat adjustments become its first chain.
 
@@ -19,6 +20,7 @@ import uuid
 from datetime import datetime, timezone
 
 import chain
+import templates
 
 SCHEMA = 4
 STREAMS = ('luminance', 'colour')
@@ -32,7 +34,9 @@ RANGES = dict(saturation=(0, 4), smoothing=(0, 8), strength=(0, 1),
               highlights=(0, 1), contrast=(-1, 1), rotation=(-180, 180), wavelet_denoise=(0, 5),
               usm_amount=(0, 1), usm_radius=(.3, 5), usm_threshold=(0, .05))
 # what a set holds; everything else a schema-3 set held is its stream's build state
-SET_KEYS = ('id', 'stream', 'label', 'inputs', 'optics', 'skipped', 'headers', 'scale_estimate')
+SET_KEYS = ('id', 'stream', 'label', 'inputs', 'optics', 'skipped', 'headers', 'scale_estimate', 'filter')
+FILTERS = ('R', 'G', 'B')     # mono filter sets of the colour stream: their ids are the filter names
+FILTER_LABELS = dict(R='Red filter', G='Green filter', B='Blue filter')
 OPTICS = ('pixel_um', 'focal_mm', 'barlow', 'aperture_mm', 'wavelength_nm')
 BUILD_STATES = ('empty', 'ready', 'queued', 'building', 'built', 'failed', 'interrupted', 'missing')
 CANVAS_CAP_MPX = 400          # above this the canvas needs confirming (plan phase 5)
@@ -44,6 +48,10 @@ def now():
 
 def new_set(key, stream, label):
     return dict(id=key, stream=stream, label=label, inputs=[], optics={})
+
+
+def new_filter_set(f):
+    return dict(new_set(f, 'colour', FILTER_LABELS[f]), filter=f)
 
 
 def new_stream():
@@ -254,6 +262,17 @@ class Project:
         data = from_phase4(data)
         p = cls(folder, data)
         p.validate()
+        lum, colour = data['luminance'], data['colour']
+        if 'template' in data:
+            try:
+                template = templates.validate_origin(data['template'])
+            except ValueError:
+                template = None
+            if template is None:
+                del data['template']
+            else:
+                template['pending'] = template['pending'] and not lum.get('mosaic')
+                data['template'] = template
         derived = folder / 'derived'
         if derived.is_dir():
             current = {data[n].get('mosaic') for n in STREAMS} | {data['colour'].get('report')}
@@ -271,18 +290,31 @@ class Project:
             if st['state'] in ('building', 'queued'):
                 st.update(state='interrupted', error='Build interrupted. Restart this set; completed mosaics were kept.')
             if st.get('mosaic') and not p.path(st['mosaic']).is_file():
-                st.update(state='missing', error='The built mosaic is missing.', mosaic=None)
-                for key in ('sets_report', 'canvas_arcsec_px', 'width', 'height', 'build_facts'):
-                    st.pop(key, None)
-                if name == 'colour':
-                    for key in ('report', 'k', 'summary', 'placement'):
-                        st.pop(key, None)
-                data['colour']['legacy_match'] = data['colour']['placement'] = None
-                data['geometry']['coverage'] = 'full'
-                data['view']['l_visible'] = True
+                p.forget(name)
+                st.update(state='missing', error='The built mosaic is missing.')
+        if not lum.get('mosaic') and colour.get('mosaic') and (colour.get('report') or p.set('RGB')['stream'] == 'both'):
+            p.forget('colour')                  # older unbuilds left a placed colour canvas behind
         if version != SCHEMA or data != before:
             p.save()
         return p
+
+    def forget(self, name):
+        """Drop a build and its dependent results. Source sets and derived files stay on disk."""
+        for stream in STREAMS if name == 'luminance' else (name,):
+            st = self.data[stream]
+            st.clear()
+            st.update(new_stream())
+            self.refresh_state(stream)
+        self.data['geometry']['coverage'] = 'full'
+        self.data['view']['l_visible'] = True
+
+    def unbuild(self, name):
+        """Make a built stream's sets editable again (its panels and optics), by forgetting its mosaic."""
+        if name not in STREAMS:
+            raise ValueError('Choose luminance or colour.')
+        if not self.data[name].get('mosaic'):
+            raise ValueError('This mosaic is not built.')
+        self.forget(name)
 
     def validate(self):
         """Sets, geometry, view and chain (plan phase 4); raises ValueError with the first problem."""
@@ -294,10 +326,16 @@ class Project:
                 or any(s.get('stream') not in STREAMS + ('both',) or not isinstance(s.get('inputs'), list)
                        or not isinstance(s.get('optics', {}), dict) for s in sets)
                 or self.set('L')['stream'] != 'luminance' or self.set('RGB')['stream'] not in ('colour', 'both')
-                or sum(s['stream'] in ('colour', 'both') for s in sets) != 1):
+                or any(s.get('filter') is not None and (s['id'] != s['filter'] or s['stream'] != 'colour') for s in sets)
+                or any(s['stream'] in ('colour', 'both') and s['id'] != 'RGB' and s.get('filter') not in FILTERS
+                       for s in sets)):
             raise ValueError('The project has invalid panel sets.')
         if self.set('RGB')['stream'] == 'both' and any(s['inputs'] for s in self.sets_of('luminance')):
             raise ValueError('A colour set that feeds both streams is the only data: the luminance sets must be empty.')
+        if self.filters() and set(self.filters()) != set(FILTERS):
+            raise ValueError('Filter colour needs all three sets: R, G and B.')
+        if self.filters() and (self.set('RGB')['inputs'] or self.set('RGB')['stream'] == 'both'):
+            raise ValueError('Colour comes from the RGB set or from the R, G and B filter sets, not both.')
         for name in STREAMS:
             if not isinstance(d.get(name), dict) or d[name].get('state') not in BUILD_STATES:
                 raise ValueError(f'The project\'s {name} build state is invalid.')
@@ -332,6 +370,47 @@ class Project:
         revision and the summary the renderer and interface read) or, for a project from before, legacy_match."""
         return self.data[name]
 
+    def filters(self):
+        """The colour stream's filter sets {R, G, B: set}, or {} when the colour is one RGB set."""
+        return {s['filter']: s for s in self.data['sets'] if s.get('filter')}
+
+    def colour_inputs(self):
+        """The colour panels: the RGB set's, or {R, G, B: paths} of the filter sets."""
+        if self.filters():
+            return {f: self.input_paths(f) for f in FILTERS}
+        return self.input_paths('RGB')
+
+    def has_colour(self):
+        c = self.colour_inputs()
+        return all(c.values()) if isinstance(c, dict) else bool(c)
+
+    def colour_optics(self):
+        """The optics colour is placed with: the RGB set's, or the first filter set's that has a pixel scale."""
+        sets = [self.filters()[f] for f in FILTERS] if self.filters() else [self.set('RGB')]
+        return next((s['optics'] for s in sets if arcsec_px(s.get('optics', {}))), {})
+
+    def set_colour_mode(self, mode):
+        """'filters': the colour from three mono sets, R, G and B (the RGB set is emptied); 'rgb': from the RGB set
+        (the filter sets are removed). Refused once colour is placed."""
+        if mode not in ('rgb', 'filters'):
+            raise ValueError('Colour comes from an RGB set or from R, G and B filter sets.')
+        if self.data['colour'].get('mosaic'):
+            raise ValueError('The colour is placed. Choose “Change panels or optics…” on it first.')
+        if mode == 'filters':
+            if self.set('RGB')['stream'] == 'both':
+                raise ValueError('The colour set feeds both streams; let it feed colour only first.')
+            rgb = self.set('RGB')
+            rgb.update(inputs=[], skipped=[])
+            rgb.pop('headers', None)
+            for f in FILTERS:
+                if f not in self.filters():
+                    self.data['sets'].append(new_filter_set(f))
+        else:
+            self.data['sets'] = [s for s in self.data['sets'] if not s.get('filter')]
+        self.data['colour']['error'] = None
+        self.data['colour']['state'] = 'empty'
+        self.refresh_state('colour')
+
     def sets_of(self, name):
         return [s for s in self.data['sets'] if s['stream'] == name]
 
@@ -344,10 +423,11 @@ class Project:
         return self.data['colour' if stream == 'both' else stream]
 
     def refresh_state(self, name):
-        """An unbuilt stream is ready when one of its sets has panels, empty otherwise."""
+        """An unbuilt stream is ready when one of its sets has panels (filter colour: all three), empty otherwise."""
         st = self.data[name]
         if st['state'] in ('empty', 'ready'):
-            st['state'] = 'ready' if any(s['inputs'] for s in self.feeding(name)) else 'empty'
+            ready = self.has_colour() if name == 'colour' and self.filters() else any(s['inputs'] for s in self.feeding(name))
+            st['state'] = 'ready' if ready else 'empty'
 
     def add_set(self, stream, label):
         """A new luminance set (colour gets more sets with per-panel placement, phase 6). Ids are s2, s3, …"""

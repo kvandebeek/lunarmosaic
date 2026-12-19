@@ -240,6 +240,21 @@ class CommandLine(unittest.TestCase):
             self.assertEqual([e['type'] for e in fin], ['wavelets', 'highlights', 'saturation', 'contrast'])
             self.assertEqual(fin[2]['params']['passes'], 1)
 
+    def test_write_chain_refuses_to_overwrite_an_input_or_share_an_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            src, recipe, out = (Path(t)/name for name in ('in.tif', 'chain.json', 'out.tif'))
+            tifffile.imwrite(src, lunar_disk(256)['image'], photometric='rgb')
+            chain.dump(chain.empty(), recipe)
+            before = src.read_bytes(), recipe.read_bytes()
+            for dest, extra, message in ((src, [], 'refusing to overwrite the input'),
+                                         (recipe, ['--chain', str(recipe)], 'refusing to overwrite the input'),
+                                         (out, ['-o', str(out)], 'two outputs of this run')):
+                done = self.run_finish(str(src), '--write-chain', str(dest), *extra)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(message, done.stderr)
+                self.assertEqual((src.read_bytes(), recipe.read_bytes()), before)
+                self.assertFalse(out.exists())
+
     def test_movie_and_facts_for_an_unusual_chain(self):
         """T-MOVIE: no contrast block and two saturation blocks."""
         d = doc_of(chain.entry('highlights'), chain.entry('saturation', {'passes': 1}),

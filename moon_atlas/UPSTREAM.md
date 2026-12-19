@@ -17,6 +17,8 @@ The previous local `moon_atlas/` experiments and design mockups are historical.
 
 Local changes to the runtime, and where upstream stands on them:
 
+- `atlas_view.py`: authenticated GET and POST requests call `touch_request()` when the host app supplies it.
+  LunarMosaic uses the hook to track idle projects. The bundled LunarAtlas launcher uses the same handler.
 - `atlas_ephem.py` (2026-10-05): a mosaic's capture time from its layout now reads each panel's time from the
   panel's name alone (`_name_time`). Upstream looked a panel name without a time up as a file, relative to the
   working folder; when that folder held the mosaic's own layout, `capture_time` recursed until Python's limit

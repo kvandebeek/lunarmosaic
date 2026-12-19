@@ -36,26 +36,32 @@ Full help:
 
 ```text
 usage: lunarmosaic.py [-h]
-                      {app,new,scales,build,match,check-match,north-up,status,chain,export} ...
+                      {app,new,colour,scales,build,match,check-match,north-up,status,chain,export} ...
 
 LunarMosaic: the local interface, and the same project steps as commands.
 
     python3 lunarmosaic.py [PROJECT]                       open the interface (the default command, `app`)
     python3 lunarmosaic.py new PROJECT --luminance FINE/ --optics 2.9,2000 --luminance WIDE/ --optics 2.9,1000 \
                            --colour RGB/ --optics 3.76,1000
+    python3 lunarmosaic.py new PROJECT --luminance L/ --red R/ --green G/ --blue B/   mono camera, filter colour
+    python3 lunarmosaic.py colour PROJECT --red R/ --green G/ --blue B/   an existing project's colour, from filters
     python3 lunarmosaic.py build PROJECT                   build the luminance, then place the colour
     python3 lunarmosaic.py chain export PROJECT FILE.json   the editing chain as a file (also for lunar_finish --chain)
     python3 lunarmosaic.py export PROJECT -o Moon.tif
 
-A project is a folder; the source panels are never changed. `new` takes any number of luminance groups and at most
-one colour group. Each group is --luminance or --colour with its files or folders, then optionally --optics
+A project is a folder; the source panels are never changed. `new` takes any number of luminance groups and the
+colour: one --colour group (RGB panels) or all three of --red, --green and --blue (mono panels shot through those
+filters; each is placed on the luminance on its own). Each group is --luminance, --colour, --red, --green or --blue
+with its files or folders, then optionally --optics
 PIXEL_UM,FOCAL_MM[,BARLOW[,APERTURE_MM]] and --label NAME for that group. Sets of different pixel scales need
 optics, or `scales` to measure and `scales --confirm` to accept their scale. Results are printed as JSON.
 
 positional arguments:
-  {app,new,scales,build,match,check-match,north-up,status,chain,export}
+  {app,new,colour,scales,build,match,check-match,north-up,status,chain,export}
     app                 open the local interface (the default command)
     new                 create a project from panel sets
+    colour              replace an unplaced project's colour panels: one RGB
+                        set, or R, G and B filters
     scales              measure the scale of luminance sets without optics
                         (D10)
     build               build the luminance mosaic, then place the colour
@@ -77,6 +83,7 @@ options:
 ```text
 usage: lunarmosaic.py app [-h] [--port PORT] [--no-browser]
                           [--history-file HISTORY_FILE] [--no-history]
+                          [--settings-folder SETTINGS_FOLDER]
                           [project]
 
 positional arguments:
@@ -90,14 +97,20 @@ options:
                         recent-project history (default:
                         ~/.lunarmosaic/recent-projects.json)
   --no-history          do not keep recent project paths
+  --settings-folder SETTINGS_FOLDER
+                        where the templates and the default project folder are
+                        kept (default: ~/.lunarmosaic)
 ```
 
 ### lunarmosaic.py new
 
 ```text
-usage: lunarmosaic.py new [-h] [--name NAME] [--luminance PATH [PATH ...]]
-                          [--colour PATH [PATH ...]] [--optics P,F[,B[,A]]]
-                          [--label NAME] [--colour-both]
+usage: lunarmosaic.py new [-h] [--name NAME] [--template NAME]
+                          [--luminance PATH [PATH ...]]
+                          [--colour PATH [PATH ...]] [--red PATH [PATH ...]]
+                          [--green PATH [PATH ...]] [--blue PATH [PATH ...]]
+                          [--optics P,F[,B[,A]]] [--label NAME]
+                          [--colour-both]
                           project
 
 Create a project. Each --luminance or --colour starts a panel set; the --optics and --label after it describe that set.
@@ -108,11 +121,22 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --name NAME           the project name (default: Untitled Moon)
+  --template NAME       start with a saved template's blocks, fitted to the
+                        pixel scale when the luminance is built
   --luminance PATH [PATH ...]
                         a luminance set: panel files or folders (repeat for
                         sets at other scales)
   --colour, --rgb PATH [PATH ...]
                         the colour set: RGB panel files or folders
+  --red PATH [PATH ...]
+                        mono panels shot through the red filter (with the
+                        other two filters, the colour)
+  --green PATH [PATH ...]
+                        mono panels shot through the green filter (with the
+                        other two filters, the colour)
+  --blue PATH [PATH ...]
+                        mono panels shot through the blue filter (with the
+                        other two filters, the colour)
   --optics P,F[,B[,A]]  the preceding set's pixel size µm, focal length mm,
                         Barlow, aperture mm
   --label NAME          the preceding set's name
@@ -381,14 +405,17 @@ python3 colour_place.py panels_rgb --canvas mosaic.tif -o colour_canvas.tif --sc
 Full help:
 
 ```text
-usage: colour_place.py [-h] --canvas CANVAS -o OUTPUT [--report REPORT]
+usage: colour_place.py [-h] [--red PATH [PATH ...]] [--green PATH [PATH ...]]
+                       [--blue PATH [PATH ...]] [--balance {disk,none}]
+                       --canvas CANVAS -o OUTPUT [--report REPORT]
                        [--scale-ratio SCALE_RATIO] [--initial INITIAL]
                        [--workers WORKERS]
-                       panels [panels ...]
+                       [panels ...]
 
 Colour panels placed one by one onto the luminance mosaic (plan phase 6; DESIGN.md §3; D8, D15, D16).
 
     python3 colour_place.py PANELS… --canvas derived/L.tif -o derived/colour_canvas.tif [--scale-ratio R]
+    python3 colour_place.py --red R/ --green G/ --blue B/ --canvas derived/L.tif -o derived/colour_canvas.tif
 
 Each panel is found at up to three levels: global (SIFT on the canvas reduced to about 2048 px, the panel
 resampled to the same pixel scale), intermediate (512 px tiles on the canvas halved — only when the global level
@@ -399,14 +426,32 @@ onto green when both RGB-shift estimators agree (D16). Panels are matched in bri
 into the colour canvas at the colour data's own sampling: canvas = K · colour canvas, K = [[k, 0, (k−1)/2],
 [0, k, (k−1)/2], [0, 0, 1]] with k = max(1, colour px ÷ canvas px) as a float (D8).
 
+Mono panels shot through red, green and blue filters (--red, --green, --blue) are placed the same way, each on its
+own: every filter is found on the luminance, so the filters register to each other through it, atmospheric
+dispersion included, and need no RGB-shift correction. Brightness is matched within each filter; each filter is
+blended into its own channel, with colour where all three cover; then the filters are balanced to equal medians on
+the lit disk (--balance none keeps their levels as stacked).
+
 Writes the colour canvas as 16-bit RGBA (alpha = coverage) and a report (default: colour_place.json beside it).
 Progress: one line per panel, "[k/N] name · …".
 
 positional arguments:
-  panels                colour panel files or folders
+  panels                colour (RGB) panel files or folders
 
 options:
   -h, --help            show this help message and exit
+  --red PATH [PATH ...]
+                        mono panels shot through the red filter: files or
+                        folders
+  --green PATH [PATH ...]
+                        mono panels shot through the green filter: files or
+                        folders
+  --blue PATH [PATH ...]
+                        mono panels shot through the blue filter: files or
+                        folders
+  --balance {disk,none}
+                        filters only: equal medians on the lit disk (default)
+                        or the levels as stacked
   --canvas CANVAS       the luminance mosaic (16-bit TIFF)
   -o, --output OUTPUT   the colour canvas to write (16-bit RGBA TIFF)
   --report REPORT       placement report (default: colour_place.json beside
@@ -684,8 +729,8 @@ options:
   -h, --help            show this help message and exit
   --layout LAYOUT       layout JSON written by mosaic_builder.py (default:
                         mosaic_layout.json)
-  --out OUT             output folder (default:
-                        /Volumes/Astro/LunarMosaic/mosaic/design_mockups)
+  --out OUT             output folder (default: /Volumes/Astro/04_software-
+                        development/lunarmosaic/mosaic/design_mockups)
   --stage1-panel STAGE1_PANEL
                         panel id shown in the feature mockup (default: 2103_9)
   --stage2-pair STAGE2_PAIR

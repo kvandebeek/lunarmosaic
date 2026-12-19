@@ -215,6 +215,7 @@ async function main() {
   await until(`J.shown('#workspace') && J.loaded(J.el('#mosaic')) && J.el('#mosaic').style.transform !== ''`, 'the mosaic on the canvas', 120000);
   const chip = await until(`/^Match \\d+\\.\\d\\d px · worst \\d+\\.\\d\\d px/.test(J.text('#match-chip')) && J.text('#match-chip')`, 'the placement chip');
   check(true, `the chip shows measured numbers: "${chip}"`);
+  check(/colour panels placed/.test(await js(`J.text('#match-description')`)), 'RGB panels are described as colour panels');
   await js(`J.click('#match-chip')`);
   await until(`J.shown('#match-popover') && document.querySelectorAll('#placement-table tbody tr').length === ${cfg.counts.colour}`, 'the per-panel table');
   const row = await js(`[...J.el('#placement-table tbody tr').children].map(td => td.textContent)`);
@@ -362,6 +363,24 @@ async function main() {
   check(await js(`getComputedStyle(J.el('#stage')).backgroundColor`) === 'rgb(51, 102, 153)' && await js(`J.el('#canvas-bg').value`) === '#336699',
         'the chosen canvas background survives the reload');
 
+  begin('save the blocks as a template, apply it, undo');
+  await until(`J.shown('#template-section') && J.el('#template-use').hidden`, 'the template section, with nothing saved yet');
+  const untouched = await serverChain();
+  await js(`J.set('#template-name', 'Journey finish'); J.click('#template-save')`);
+  await until(`[...J.el('#template-select').options].some(o => o.value === 'Journey finish') && J.shown('#template-apply')`, 'the saved template in the list');
+  check(/″\/px/.test(await js(`J.el('#template-select').selectedOptions[0].textContent`)), 'the template carries the mosaic\'s pixel scale');
+  await js(`J.click('#template-apply')`);
+  await until(`J.state().then(s => s.project.template?.name === 'Journey finish')`, 'the template to be applied');
+  const applied = await serverChain(), ids = d => ['luminance', 'colour', 'final'].flatMap(k => d.chains[k].map(e => e.id));
+  const shape = d => JSON.stringify(['luminance', 'final'].map(k => d.chains[k].map(e => [e.type, e.params, e.limb_fade_px, e.enabled])));
+  check(applied.previews.length === untouched.previews.length && ids(applied).every(i => !ids(untouched).includes(i)), 'its blocks get fresh ids; the previews stay');
+  check(shape(applied) === shape(untouched), 'at the mosaic\'s own pixel scale the template changes no value');
+  check(/Journey finish/.test(await js(`J.el('#template-origin').textContent`)), 'the workspace names the template the blocks came from');
+  await until(`!J.el('#toast').hidden && !!J.el('#toast button')`, 'the Undo offer');
+  await js(`J.el('#toast button').click(), true`);
+  await until(`J.state().then(s => !s.project.template && s.project.chain.chains.final.map(e => e.id).join() === '${untouched.chains.final.map(e => e.id).join()}')`, 'Undo to bring the blocks back');
+  await until(`document.querySelectorAll('.block').length === 4 && J.el('#template-origin').textContent === ''`, 'the editor after the undo');
+
   begin('load a chain file, then export a TIFF');
   const file = await js(`J.get('chain-file?id=${id}')`);
   file.chains.final.find(e => e.type === 'contrast').params.strength = 0.2;
@@ -395,6 +414,34 @@ async function main() {
   const reopened = JSON.parse(await snapshot()), keptState = JSON.parse(kept);
   check(JSON.stringify(reopened.chain) === JSON.stringify(keptState.chain) && JSON.stringify(reopened.blocks) === JSON.stringify(keptState.blocks),
         'the reopened project has the same chain and editor');
+
+  begin('confirm an oversized canvas separately for each project and build');
+  const canvasButton = prefix => `Array.from(J.el('#canvas-confirm').querySelectorAll('button')).find(b => b.textContent.startsWith('${prefix}'))`;
+  const waitForConfirmation = () => until(`J.shown('#canvas-confirm') && J.el('#build-both').disabled && !!${canvasButton('Build at full size')}`,
+                                         'a fresh canvas confirmation');
+  for (const [i, folder] of cfg.canvas_projects.entries()) {
+    await js(`J.click('#home'); J.set('#project-name', 'Canvas ${i}'); J.set('#project-folder', ${JSON.stringify(folder)}); J.click('#create')`);
+    await until(`J.shown('#import-page') && J.state().then(s => s.project?.name === 'Canvas ${i}')`, 'the new canvas project');
+    await useFolder('L', cfg.fine, 10000);
+    await waitForConfirmation();
+    if (i === 0) {
+      await js(`${canvasButton('Use a smaller canvas')}.click()`);
+      await until(`J.text('#canvas-confirm').includes('will be reduced') && !J.el('#build-both').disabled`, 'the reduced option');
+      await js(`${canvasButton('Undo')}.click()`);
+      await waitForConfirmation();
+    }
+    await js(`${canvasButton('Build at full size')}.click()`);
+    await until(`J.text('#canvas-confirm').includes('Confirmed') && !J.el('#build-both').disabled`, 'the full-size confirmation');
+  }
+  await js(`J.click('#build-both')`);
+  await until(`J.shown('#build-page')`, 'the full-size build to start');
+  await job('the full-size build', 600000);
+  const full = await js(`J.state().then(s => s.project.luminance)`);
+  check(full.state === 'built' && full.canvas_scale === 1 && full.max_canvas_mpx > 400, 'full-size confirmation builds at native scale');
+  await js(`(async () => { const {project} = await J.state(); return (await fetch('/api/unbuild', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({id: project.id, streams: ['luminance']})})).ok; })()`);
+  await js(`J.click('[data-page="import"]')`);
+  await waitForConfirmation();
 
   begin('no console errors');
   await sleep(500);

@@ -72,7 +72,7 @@ class Journey(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='journey-') as tmp:
             root = Path(tmp)
             counts = journey_sets(root)
-            app = Application(history_path=root/'recent.json')
+            app = Application(history_path=root/'recent.json', home=root/'home')
             srv = start_server(0, app=app, token=secrets.token_urlsafe(16), log=lambda *a, **k: None)
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             profile = root/'chrome'
@@ -89,7 +89,8 @@ class Journey(unittest.TestCase):
                 port = port_file.read_text().split()[0]
                 cfg = dict(folder=str(root/'Journey.lunarmosaic'), fine=str(root/'fine'), coarse=str(root/'coarse'),
                            colour=str(root/'colour'), counts=counts, export=str(root/'out'/'Moon-LRGB.tif'),
-                           chain_file=str(root/'imported.chain.json'))
+                           chain_file=str(root/'imported.chain.json'),
+                           canvas_projects=[str(root/f'Canvas {n}.lunarmosaic') for n in ('A', 'B')])
                 done = subprocess.run([node, str(HERE/'ui_journey.js'), port, srv.url(secret=True), json.dumps(cfg)],
                                       capture_output=True, text=True, timeout=1800)
                 print(done.stdout)

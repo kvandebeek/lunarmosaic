@@ -233,3 +233,6 @@ body{font-size:var(--type-body)}
 /* The bundled LunarAtlas theme sizes buttons, chips, status tags and key caps for a denser viewer */
 .btn{font-size:var(--type-compact)}
 .chip,.tag,kbd,.sub{font-size:var(--type-micro)}
+.rebuild-row{margin-top:14px}.quit-page{max-width:560px;margin:18vh auto;padding:0 24px}
+.template-section .path-row{margin-bottom:6px}.template-section .button-row{margin-top:10px}.template-section #template-info:empty,.template-section #template-origin:empty{display:none}
+.default-folder{margin-top:-4px}.default-folder .btn{margin-left:4px}

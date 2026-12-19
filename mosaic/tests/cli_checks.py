@@ -167,6 +167,33 @@ class Commands(unittest.TestCase):
         project = json.loads((self.dir/'mixed.lunarmosaic'/'project.json').read_text())
         self.assertEqual(project['luminance']['max_canvas_mpx'], 50)      # the confirmed size, kept with the stream
 
+    def test_08b_lunarmosaic_filter_colour(self):
+        # mono R, G and B panels: the colour panels split into their channels, as a filter wheel would give them
+        for c, f in enumerate('RGB'):
+            (self.dir/f).mkdir(exist_ok=True)
+            for src in sorted((self.dir/'panels_rgb').glob('*.tif')):
+                tifffile.imwrite(self.dir/f/src.name, np.ascontiguousarray(tifffile.imread(src)[..., c]), photometric='minisblack')
+        done = self.run_cmd('lunarmosaic.py', 'new', 'bad.lunarmosaic', '--luminance', 'panels', '--colour', 'panels_rgb',
+                            '--red', 'R', ok=False)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn('not both', done.stderr)
+        self.run_cmd('lunarmosaic.py', 'new', 'filters.lunarmosaic', '--luminance', 'panels',
+                     '--red', 'R', '--green', 'G', '--blue', 'B', '--optics', '2.9,1000')
+        done = self.run_cmd('lunarmosaic.py', 'build', 'filters.lunarmosaic')
+        self.assertEqual(json.loads(done.stdout[done.stdout.rindex('{'):]), {'L': 'built', 'RGB': 'built'})
+        project = json.loads((self.dir/'filters.lunarmosaic'/'project.json').read_text())
+        report = json.loads((self.dir/'filters.lunarmosaic'/project['colour']['report']).read_text())
+        self.assertEqual(report['source'], 'filters')
+        self.assertLess(max(np.hypot(*v['systematic_px']) for v in report['channels'].values() if 'systematic_px' in v), .15)
+        # an existing project's colour, switched to filters by command
+        self.run_cmd('lunarmosaic.py', 'new', 'later.lunarmosaic', '--luminance', 'panels', '--colour', 'panels_rgb')
+        status = json.loads(self.run_cmd('lunarmosaic.py', 'colour', 'later.lunarmosaic', '--red', 'R', '--green', 'G',
+                                         '--blue', 'B').stdout)
+        sets = {s['id']: s for s in status['sets']}
+        self.assertEqual(sets['RGB']['inputs'], [])
+        self.assertEqual([len(sets[f]['inputs']) for f in 'RGB'], [self.counts['panels_rgb']] * 3)
+        self.assertEqual(status['colour']['state'], 'ready')
+
     def test_09_lunarmosaic_app(self):
         proc = subprocess.Popen([sys.executable, str(ROOT/'lunarmosaic.py'), 'moon.lunarmosaic', '--no-browser', '--no-history',
                                  '--port', '18768'], cwd=self.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
