@@ -929,27 +929,26 @@ def collapse(acc, wacc, down_to=0, free=False):
 
 # ================================================================ stage 8: finishing
 
-def finish(out, coverage, q=4, feather=12, background="neutral-black", colour="highlands", log=None):
-    """Background neutralisation, colour balance, black space; in place on the float32 BGR canvas."""
-    info = {}
-    Hh, Wh = out.shape[0] // q, out.shape[1] // q
-    small = cv2.resize(out, (Wh, Hh), interpolation=cv2.INTER_AREA)
-    cov = cv2.resize(coverage.astype(np.uint8), (Wh, Hh), interpolation=cv2.INTER_NEAREST) > 0
-    lum = 0.0722 * small[..., 0] + 0.7152 * small[..., 1] + 0.2126 * small[..., 2]
+def _lit_disk(lum, cov):
+    """Return a disk mask only when the covered image has a distinct, narrow sky level."""
     ls = cv2.GaussianBlur(lum, (0, 0), 2)
-    # the sky: below 0.02 when the stacks have no pedestal; otherwise a band just above the darkest covered level, as
-    # long as that level is far below the bright Moon (the 95th percentile, whatever the share of sky in the frame;
-    # maria stay above ~0.45 of it; measured on the 26 May 2026 set: sky 0.072 against 0.25 median on the disk)
-    lo_ = float(np.percentile(ls[cov], 2)) if cov.any() else 0.0
-    if lo_ < 0.02:
-        dark = cov & (ls < 0.02)
-    elif lo_ < 0.35 * float(np.percentile(ls[cov], 95)):
-        dark = cov & (ls < lo_ + 0.02)
-    else:
-        dark = np.zeros_like(cov)
-    bg = float(np.median(ls[dark])) if dark.any() else 0.0
-    sig = float(np.median(np.abs(ls[dark] - bg)) * 1.4826) if dark.any() else 0.0
+    # Keep the blur's 8 px radius clear of gaps and padding when measuring the sky.
+    sample = cv2.erode(cov.astype(np.uint8), np.ones((17, 17), np.uint8)) > 0
+    if not sample.any():
+        return None
+    low, high = np.percentile(ls[sample], [2, 95])
+    if low >= 0.35 * high:
+        return None
+    # Dark maria can pass the brightness test on a close-up. Look for a sky
+    # peak in the lowest 5% of the contrast range, independent of exposure.
+    # A real pedestal (e.g. 0.072 on 26 May) is tightly clustered there.
+    band = 0.05 * (high - low)
+    dark = sample & (ls <= low + band)
+    bg = float(np.median(ls[dark]))
+    sig = float(np.median(np.abs(ls[dark] - bg)) * 1.4826)
     thr = max(5 * sig, 0.004)
+    if 5 * sig >= band or bg + thr >= high:
+        return None
     disk = (cov & (ls > bg + thr)).astype(np.uint8)
     n, labc, st, _ = cv2.connectedComponentsWithStats(disk, connectivity=8)
     if n > 1:
@@ -964,7 +963,7 @@ def finish(out, coverage, q=4, feather=12, background="neutral-black", colour="h
     # small peaks (~10 px) are diluted below the threshold by the blur above: find them again on a lightly
     # smoothed copy, at 8 sigma of its own sky noise
     fine = cv2.GaussianBlur(lum, (0, 0), 0.7)
-    sig_f = float(np.median(np.abs(fine[dark] - bg)) * 1.4826) if dark.any() else 0.0
+    sig_f = float(np.median(np.abs(fine[dark] - bg)) * 1.4826)
     isl = (cov & (fine > bg + max(8 * sig_f, 0.004))).astype(np.uint8)
     n_i, lab_i, st_i, _ = cv2.connectedComponentsWithStats(isl, connectivity=8)
     if n_i > 1:
@@ -977,9 +976,24 @@ def finish(out, coverage, q=4, feather=12, background="neutral-black", colour="h
     inv = (1 - disk).astype(np.uint8)
     n2, lab2 = cv2.connectedComponents(inv, connectivity=4)
     edge = np.unique(np.concatenate([lab2[0], lab2[-1], lab2[:, 0], lab2[:, -1]]))
-    disk = ~np.isin(lab2, edge[edge > 0]) if n2 > 1 else disk.astype(bool)
-    outside = cv2.distanceTransform((~disk).astype(np.uint8), cv2.DIST_L2, 5)
-    sky = cov & ~disk & (outside > 60 / q)
+    return ~np.isin(lab2, edge[edge > 0]) if n2 > 1 else disk.astype(bool)
+
+
+def finish(out, coverage, q=4, feather=12, background="neutral-black", colour="highlands", log=None):
+    """Background neutralisation, colour balance, black space; in place on the float32 BGR canvas."""
+    info = {}
+    Hh, Wh = out.shape[0] // q, out.shape[1] // q
+    small = cv2.resize(out, (Wh, Hh), interpolation=cv2.INTER_AREA)
+    cov = cv2.resize(coverage.astype(np.uint8), (Wh, Hh), interpolation=cv2.INTER_NEAREST) > 0
+    lum = 0.0722 * small[..., 0] + 0.7152 * small[..., 1] + 0.2126 * small[..., 2]
+    disk = _lit_disk(lum, cov)
+    if disk is None:
+        disk = cov
+        outside = None
+        sky = np.zeros_like(cov)
+    else:
+        outside = cv2.distanceTransform((~disk).astype(np.uint8), cv2.DIST_L2, 5)
+        sky = cov & (outside > 60 / q)
     info["sky_px"] = int(sky.sum()) * q * q
     if background != "keep" and sky.sum() > 50000 / (q * q):
         ped = np.array([float(np.median(small[..., c][sky])) for c in range(3)])
@@ -989,7 +1003,10 @@ def finish(out, coverage, q=4, feather=12, background="neutral-black", colour="h
         info["pedestal_bgr"] = (ped * 65535).round(1).tolist()
         info["residual_sky_bgr"] = [round(float(np.median(small[..., c][sky])) * 65535, 2) for c in range(3)]
     elif background != "keep" and log:
-        log("too little sky for background neutralisation: skipped")
+        if outside is None:
+            log("No distinct sky level found. Preserving all covered terrain.")
+        else:
+            log("too little sky for background neutralisation: skipped")
     if colour != "none":
         inner = cv2.distanceTransform(disk.astype(np.uint8), cv2.DIST_L2, 5) > 40 / q
         lum = 0.0722 * small[..., 0] + 0.7152 * small[..., 1] + 0.2126 * small[..., 2]
@@ -1006,13 +1023,14 @@ def finish(out, coverage, q=4, feather=12, background="neutral-black", colour="h
             small *= g
             info["colour_gains_bgr"] = g.round(4).tolist()
             info["colour_before_bgr"] = (m / target).round(4).tolist()
-    if background == "neutral-black":
-        w4 = np.clip(1 - outside / (feather / q), 0, 1)
+    if background == "neutral-black" and outside is not None:
+        w4 = np.clip(1 - outside / max(feather / q, 1), 0, 1)
         w4 = (0.5 - 0.5 * np.cos(np.pi * w4)).astype(np.float32)          # cosine ramp outward from the limb
         w4[disk] = 1
         w = cv2.resize(w4, (out.shape[1], out.shape[0]), interpolation=cv2.INTER_LINEAR)
         for c in range(3):
             out[..., c] *= w
+    if background == "neutral-black":
         out[~coverage] = 0
     sample = out[::7, ::7].reshape(-1, 3)
     p = float(np.percentile(sample, 99.99))

@@ -282,6 +282,11 @@ class Finder:
         half, stride = tile // 2, tile // 2
         xs = np.arange(x0 + half, x1 - half + 1, stride)
         ys = np.arange(y0 + half, y1 - half + 1, stride)
+        # A wide colour panel may extend far beyond a luminance close-up.
+        # Off-canvas centres would inherit the edge's texture score and
+        # displace usable tiles from the limited correlation search.
+        xs = xs[(xs >= 0) & (xs * reduce < c.w)]
+        ys = ys[(ys >= 0) & (ys * reduce < c.h)]
         if not len(xs) or not len(ys):
             return np.zeros((0, 2)), np.zeros((0, 2))
         cx, cy = [v.ravel().astype(float) for v in np.meshgrid(xs, ys)]

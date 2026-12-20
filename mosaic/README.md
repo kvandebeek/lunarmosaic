@@ -104,7 +104,11 @@ All results are deterministic (identical input → identical output).
 | 6 | Matching brightness | gain + offset per panel and colour channel from shared terrain |
 | 7 | Choosing the sharpest regions | per-region sharpest panel (with an edge taper); lower-quality panels add no detail where a better one covers the terrain |
 | 8 | Blending | 7-level multi-band blend, each panel only inside its won region |
-| 9 | Finishing | sky pedestal removed (also when the stacks carry a pedestal above 2 % of full scale), highlands colour-balanced, black space with a feathered limb, 16-bit uncompressed TIFF |
+| 9 | Finishing | removes the sky pedestal and feathers the limb to black when a distinct sky level is present, balances highland colour and writes a 16-bit uncompressed TIFF |
+
+On close-ups the builder keeps dark terrain when it cannot identify a distinct sky level.
+To recover detail clipped by an earlier build, rebuild the luminance from the original panels.
+In the app, choose **Change panels or optics…** on the luminance set, then **Build mosaics**.
 
 The mosaic keeps the camera's orientation; `lunar_finish.py` turns it north up as its last step. `--north-up` turns the
 mosaic itself instead, folded into the panel poses (no extra resample).

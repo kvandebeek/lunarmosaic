@@ -206,6 +206,43 @@ def sky_pedestal_neutralised():
     assert abs(out[600, 600].mean() - (0.30 - 0.072)) < 0.02, "disk not kept"
 
 
+def close_up_preserves_dark_terrain():
+    """The Moon2 close-up has a continuous dark slope reaching the frame edge and no patch of sky."""
+    h, w = 800, 1200
+    y, x = np.indices((h, w), dtype=np.float32)
+    terrain = 0.065 + 0.35 * x / w + 0.008 * np.sin(y / 25)
+    coverage = np.ones((h, w), bool)
+    coverage[:360, -80:] = False
+    for exposure in (1.0, 0.15, 0.01):
+        image = np.repeat((terrain * exposure)[..., None], 3, axis=2)
+        image[~coverage] = 0
+        for background in ("neutral-black", "neutral", "keep"):
+            out = image.copy()
+            info = ms.finish(out, coverage, background=background, colour="none")
+            assert "pedestal_bgr" not in info, (exposure, background, info.get("pedestal_bgr"))
+            assert info["sky_px"] == 0
+            np.testing.assert_array_equal(info["disk_small"], coverage[::4, ::4])
+            np.testing.assert_array_equal(out, image)
+
+
+def partial_disk_with_real_sky():
+    """A cropped limb still has measurable sky. Only neutral-black should mask the residual sky."""
+    sky = np.array([0.030, 0.050, 0.040], np.float32)
+    image = np.full((600, 800, 3), sky, np.float32)
+    image[:, 320:] += 0.25
+    image[100:200, 80:180] += 0.001  # faint variation above the median sky
+    coverage = np.ones(image.shape[:2], bool)
+    for background in ("neutral-black", "neutral", "keep"):
+        out = image.copy()
+        info = ms.finish(out, coverage, background=background, colour="none")
+        if background == "keep":
+            np.testing.assert_array_equal(out, image)
+        else:
+            np.testing.assert_allclose(info["pedestal_bgr"], sky * 65535, atol=0.1)
+            np.testing.assert_allclose(out[300, 600], 0.25, atol=1e-6)
+            np.testing.assert_allclose(out[150, 130], 0 if background == "neutral-black" else 0.001, atol=1e-6)
+
+
 def mesh_model_round_trip():
     """poly3+mesh: a zero mesh equals poly3; with a smooth mesh, from_canvas inverts to_canvas; the layout row
     (padded to the longest panel) still decodes."""
@@ -278,7 +315,8 @@ def capture_time_from_a_layout_ends():
 
 CHECKS = (bridge_drop, fine_all_fallback, mesh_no_tiles_fallback, photometry_no_overlap, pyramid_levels_and_border0, proxy_non_divisible, finish_cancel,
           contrast_curve_monotonic, no_gaps_at_panel_edges, lit_peaks_beyond_terminator_kept, json_safe_and_bounded_map,
-          mesh_model_round_trip, sky_pedestal_neutralised, atlas_limb_failure_falls_back, capture_time_from_a_layout_ends)
+          mesh_model_round_trip, sky_pedestal_neutralised, close_up_preserves_dark_terrain, partial_disk_with_real_sky,
+          atlas_limb_failure_falls_back, capture_time_from_a_layout_ends)
 
 
 class ReviewRegressions(unittest.TestCase):

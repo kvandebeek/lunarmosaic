@@ -112,6 +112,21 @@ class Placement(unittest.TestCase):
     def tearDownClass(cls):
         cls.work.cleanup()
 
+    def test_wide_colour_panel_over_luminance_close_up(self):
+        # A sharp crop edge used to give every off-canvas tile a high texture
+        # score, spending the entire search budget outside the close-up.
+        panel = np.random.default_rng(42).random((1536, 1536), dtype=np.float32) * .3 + .1
+        crop = panel[768:1280, 768:1280]
+        crop[:4] = crop[:, :4] = 0
+        path = self.root / 'close-up.tif'
+        tifffile.imwrite(path, crop)
+        finder = cp.Finder(cp.Canvas(path))
+        pose = cp.Pose(panel.shape[::-1], matrix=[[1, 0, -768], [0, 1, -768], [0, 0, 1]])
+        for reduce in (1, 2):
+            X, P = finder.tiles(panel, np.ones_like(panel, bool), pose, ratio=1, reduce=reduce, tile=64, max_tiles=8)
+            self.assertGreaterEqual(len(X), cp.MIN_TILES)
+            np.testing.assert_allclose(pose.to_canvas(P), X, atol=.25)
+
     def test_t_place_drift_and_t_de(self):
         folder = self.root/'drift'
         scene, truth, _ = scene_panels(folder)
