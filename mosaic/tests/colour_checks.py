@@ -26,7 +26,7 @@ import tifffile
 
 import colour_place as cp
 import filters as F
-from mixed_checks import sharp_disk
+from mixed_checks import scene_texture, sharp_disk
 from synthetic import _panel_grid, cut_panels
 
 
@@ -126,6 +126,27 @@ class Placement(unittest.TestCase):
             X, P = finder.tiles(panel, np.ones_like(panel, bool), pose, ratio=1, reduce=reduce, tile=64, max_tiles=8)
             self.assertGreaterEqual(len(X), cp.MIN_TILES)
             np.testing.assert_allclose(pose.to_canvas(P), X, atol=.25)
+
+    def test_scale_estimated_on_a_luminance_close_up(self):
+        # A wide panel is reduced for the match, a close-up canvas is not: here the proxies differ 7.5× where the
+        # pixels differ 5.9×, and the gate used to hold the proxies' scale under 7.
+        panel = scene_texture(1280)[280:1000]
+        close_up = cv2.resize(panel[200:549, 500:849], (2048, 2048), interpolation=cv2.INTER_CUBIC)
+        path = self.root / 'close-up-scale.tif'
+        tifffile.imwrite(path, np.rint(np.clip(close_up, 0, 1) * 65535).astype(np.uint16))
+        ratio = cp.Finder(cp.Canvas(path)).scale_estimate(panel, np.ones(panel.shape, bool))
+        self.assertIsNotNone(ratio)
+        self.assertAlmostEqual(ratio, 2048 / 349, delta=.03)
+
+    def test_scale_estimated_when_the_first_panels_miss_the_close_up(self):
+        # Only the first five panels used to be asked; none of them reaches this corner of the scene.
+        folder = self.root / 'corner'
+        scene, _, canvas = scene_panels(folder)
+        tifffile.imwrite(canvas, np.rint(scene[1300:, 900:].astype(np.float32).mean(axis=2)).astype(np.uint16))
+        doc = place(folder)
+        self.assertIn('estimated', doc['scale_source'])
+        self.assertAlmostEqual(doc['scale_ratio'], 2.0, delta=.02)
+        self.assertGreaterEqual(doc['summary']['placed'], 1)
 
     def test_t_place_drift_and_t_de(self):
         folder = self.root/'drift'

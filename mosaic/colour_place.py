@@ -24,6 +24,7 @@ Progress: one line per panel, "[k/N] name · …".
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import itertools
 import json
 import math
 import os
@@ -255,8 +256,12 @@ class Finder:
         """The panel's pixel in canvas px from a wide-gate match (D10), or None."""
         f = min(1.0, 1000 / max(L.shape))
         feats, pm, A = self.resampled_features(L, mask, f)
-        r, _ = mc.verify_pair(feats, self.feats, pm, self.pm, scale_range=(0.15, 7), min_inliers=40, min_ratio=0.3)
-        return None if r is None else r['scale'] * self.g * A[0, 0]     # canvas_g = s · panel · f
+        unit = self.g * A[0, 0]                                          # canvas_g = s · panel · f
+        # The gate holds for the proxies' scale or for the pixels' own, whichever is wider: a wide panel reduced
+        # for the match is far coarser than an unreduced close-up canvas, with pixels only twice as large.
+        gate = (min(0.15, 0.15 / unit), max(7, 7 / unit))
+        r, _ = mc.verify_pair(feats, self.feats, pm, self.pm, scale_range=gate, min_inliers=40, min_ratio=0.3)
+        return None if r is None else r['scale'] * unit
 
     def find_global(self, L, mask, ratio):
         """Panel px -> canvas px (3×3) from SIFT on the panel resampled to the reduced canvas's pixel scale, with the
@@ -660,7 +665,8 @@ def run(args, log=print):
                             filter=f)
     ratio, source = args.scale_ratio, 'given'
     if not ratio:
-        found = [r for r in (finder.scale_estimate(v['L'], v['mask']) for v in list(panels.values())[:5]) if r]
+        # five matches settle it; on a luminance close-up most colour panels lie elsewhere, so every panel may be asked
+        found = list(itertools.islice((r for r in (finder.scale_estimate(v['L'], v['mask']) for v in panels.values()) if r), 5))
         if not found:
             raise ValueError('the colour panels could not be matched to the luminance canvas at any scale; give --scale-ratio')
         ratio, source = float(np.median(found)), f'estimated on {len(found)} panel(s)'
