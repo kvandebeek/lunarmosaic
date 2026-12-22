@@ -175,6 +175,9 @@ unsharp mask and sometimes after.
 | À-trous wavelets | bias per layer in PixInsight units, gain shown beside it | all | §5.1 |
 | Unsharp mask | amount %, radius px, threshold levels | all | §5.2 |
 | Gaussian blur | sigma px | all | on the colour path this is chroma denoise |
+| Noise reduction · wavelets | threshold × measured layer noise, amount, layers, kernel | luminance | PixInsight MultiscaleLinearTransform soft-thresholding |
+| Noise reduction · non-local means | strength × measured noise, patch px, search window px | luminance | OpenCV `fastNlMeansDenoising` on 16-bit values |
+| Noise reduction · edge-aware | strength × measured noise, radius px | luminance | self-guided filter (He et al.) |
 | Deconvolution | PSF (Airy disk radius, diffraction intensity, seeing index) or an uploaded PSF; iterations, dering strength and radius, blend raw | all; best first | §5.4 |
 | White balance | background and white references, each auto or a drawn rectangle; white limits; structure detection | colour, final | §5.3 |
 | Sub-pixel RGB shift | automatic detection, dx/dy readout, nudge pad per channel | colour; also before the split | §6 |

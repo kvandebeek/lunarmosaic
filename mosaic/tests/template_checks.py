@@ -95,6 +95,16 @@ class Templates(unittest.TestCase):
         self.assertTrue(any('finest' in n for n in notes))
         self.assertEqual(chain.validate(coarse), [])
 
+    def test_fit_leaves_noise_reduction_sizes(self):
+        """Noise is per pixel at any scale: the noise-reduction blocks keep their sizes, and nothing is noted."""
+        doc = chain.empty()
+        doc['chains']['luminance'] = [chain.entry('nr_wavelet', dict(layers=4)),
+                                      chain.entry('nr_nlm', dict(patch=7, search=21)),
+                                      chain.entry('nr_edge', dict(radius=3))]
+        doc = chain.normalised(doc)
+        for to in (0.105, 0.84):
+            self.assertEqual(templates.fit(doc, 0.21, to), (doc, []))
+
     def test_application(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

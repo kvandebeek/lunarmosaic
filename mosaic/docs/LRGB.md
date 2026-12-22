@@ -52,8 +52,11 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    takes lightness from the luminance and colour from the colour chain, at the colour strength set there. **+ Add a
    block** offers levels, curves, highlights, contrast, à-trous wavelets, unsharp mask, Gaussian blur,
    deconvolution, white balance, sub-pixel RGB shift and saturation; a block a chain cannot take is greyed with the
-   reason. Parameters are in the units of the program each block reproduces: PixInsight biases with the gain
-   beside each, Photoshop percent, pixels and levels, Curves over the histogram arriving at the block. Blocks are
+   reason. The luminance chain also takes three noise-reduction blocks: wavelets (small coefficients shrunk per
+   layer, as PixInsight's MultiscaleLinearTransform), non-local means (similar patches averaged) and edge-aware
+   (a guided filter). Each measures the noise arriving at it, shows it as a readout, and takes its strength in
+   multiples of that noise. Parameters are in the units of the program each block reproduces: PixInsight biases
+   with the gain beside each, Photoshop percent, pixels and levels, Curves over the histogram arriving at the block. Blocks are
    reordered by dragging the grip or with Alt+↑/↓, switched off, duplicated and deleted; every block can fade
    towards the limb. Readouts below each block come from the image itself: the wavelet layer the detail reaches,
    white-balance gains, every RGB-shift estimate, the deconvolution's first dark ring. White-balance references
@@ -87,7 +90,8 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
    scale so that the same detail on the Moon is treated. On all three chains, fitting multiplies unsharp-mask
    radius, Gaussian blur sigma, the synthetic PSF's Airy radius, dering radius, chroma blur and limb fades by
    template scale ÷ mosaic scale. Wavelet layers move by log₂ of that ratio, so a 2× Barlow moves each bias one
-   layer coarser. Amounts and strengths keep their values. The fit uses the scale of the built luminance canvas.
+   layer coarser. Amounts and strengths keep their values, and so do the noise-reduction blocks' sizes in pixels:
+   noise is per pixel at any scale. The fit uses the scale of the built luminance canvas.
    A template chosen before the build is fitted when the canvas is ready, unless you edit the chain first.
    A canvas without an absolute pixel scale uses the template as saved. Templates omit preview and white-balance
    reference rectangles because those belong to one image.

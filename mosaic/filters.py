@@ -152,11 +152,14 @@ def guided_denoise(L, r, eps):
 
 def nlm_denoise(L, h, patch, search):
     """OpenCV's non-local means on 16-bit values (NORM_L1, the only norm it takes for uint16); h in [0, 1] units.
-    Measured on a noisy step: h = 0.5 σ leaves 46 % of the noise, 1 σ 9 %, and edges hold up to about 1 σ."""
-    u = np.round(np.clip(L, 0, 1) * 65535).astype(np.uint16)
+    Measured on a noisy step: h = 0.5 σ leaves 46 % of the noise, 1 σ 9 %, and edges hold up to about 1 σ.
+    What lies outside [0, 1] (a sharpening block's overshoot) cannot go through 16 bits: it is passed on as it is,
+    for a later block to bring back."""
+    inside = np.clip(L, 0, 1)
+    u = np.round(inside * 65535).astype(np.uint16)
     out = cv2.fastNlMeansDenoising(u, h=[float(h) * 65535], templateWindowSize=patch, searchWindowSize=search,
                                    normType=cv2.NORM_L1)
-    return out.astype(np.float32) / 65535
+    return out.astype(np.float32) / 65535 + (L - inside)
 
 
 def lunar_weight(hue, floor=0.15, ramp=30.0):

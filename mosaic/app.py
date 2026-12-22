@@ -1046,6 +1046,10 @@ class Application:
             old = dict(p.data['geometry'])
             new = dict(old, rotation=result['rotation'], mirror=result['mirror'])
             self.move_crop(old, new)
+            try:
+                self.get_scene().geometry(new)        # a common rectangle and the crop must exist, as for any turn
+            except ValueError as e:
+                raise ValueError(f'{e} The previous view was kept.') from None
             p.set_geometry(new)
             self.move_previews(old, p.data['geometry'])
             p.data['orientation'] = result

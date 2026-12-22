@@ -9,6 +9,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[0]))
 import block_catalog  # noqa: E402
+import blocks as B  # noqa: E402
 import chain  # noqa: E402
 
 SIGMA = 0.01
@@ -79,6 +80,22 @@ class NoiseReduction(unittest.TestCase):
             with self.subTest(block=type):
                 out, _ = self.run_block(type, {'strength': 0})
                 self.assertLess(float(np.abs(out - x).max()), 1e-6)
+
+    def test_values_outside_the_range_pass_through(self):
+        """A sharpening block's overshoot arrives above 1 or below 0: no style may clip it."""
+        y = np.full((200, 200), .5, np.float32)
+        y[:, :100] = 1.15
+        y[:20] = -.05
+        y += np.random.default_rng(3).standard_normal(y.shape).astype(np.float32) * .004
+        x = np.dstack([y] * 3)
+        ctx = type('Ctx', (), {'scale': 1.0})
+        for type_ in STYLES:
+            with self.subTest(block=type_):
+                blk = B.BLOCKS[type_]
+                p = blk.normalise({})
+                out = blk.apply(x, p, blk.prepare('probe', x, p, ctx), ctx)[..., 0]
+                self.assertAlmostEqual(float(out[40:, :90].mean()), 1.15, delta=.002)
+                self.assertAlmostEqual(float(out[:15, 110:].mean()), -.05, delta=.002)
 
     def test_luminance_chain_only(self):
         for type in STYLES:

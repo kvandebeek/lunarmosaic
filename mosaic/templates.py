@@ -11,7 +11,9 @@ of another scale can fit it (fit()), so that the same detail on the Moon is trea
     wavelet biases and grain protection                         moved log2(ratio) layers (layer i is 2^i px)
 
 Fitting uses canvas pixels on every path. Amounts, strengths and other parameters independent of pixel size
-keep their values. Templates omit preview rectangles and use automatic white-balance references.
+keep their values. So do the noise-reduction blocks' layers, patch, search window and radius: they follow the
+noise, which is per pixel at any scale. Templates omit preview rectangles and use automatic white-balance
+references.
 
     templates/<name>.json   {format, version, name, saved, arcsec_px, chain}
     settings.json           {projects_folder}

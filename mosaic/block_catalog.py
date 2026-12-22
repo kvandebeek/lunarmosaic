@@ -30,7 +30,7 @@ UI = {
     'nr_wavelet': ('Noise reduction · wavelets', 'detail', 'PixInsight MultiscaleLinearTransform: small coefficients shrunk per layer', {
         'strength': ('Threshold', '× noise', 0.1), 'amount': ('Amount', '', 0.05), 'layers': ('Layers', '', 1),
         'kernel': ('Kernel', '', None)}),
-    'nr_nlm': ('Noise reduction · non-local means', 'detail', 'averages similar patches; keeps rims and rilles, slow', {
+    'nr_nlm': ('Noise reduction · non-local means', 'detail', 'averages similar patches; keeps rims and rilles', {
         'strength': ('Strength', '× noise', 0.05), 'patch': ('Patch', 'px', 2), 'search': ('Search window', 'px', 2)}),
     'nr_edge': ('Noise reduction · edge-aware', 'detail', 'guided filter: smooths flat areas, holds strong edges', {
         'strength': ('Strength', '× noise', 0.1), 'radius': ('Radius', 'px', 1)}),
