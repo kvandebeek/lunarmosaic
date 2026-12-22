@@ -1296,7 +1296,8 @@ class Application:
                     levels=('histogram', 'sky_level', 'shadow_level', 'highlight_level'),
                     white_balance=('B', 'W', 'g', 'ratios', 'pixels', 'note'), rgb_shift=('crops', 'estimates', 'r', 'b'),
                     deconvolution=('mono', 'dering_threshold', 'first_dark_ring_px'),
-                    wavelets=('noise', 'cutoff', 'suggested_layer'))
+                    wavelets=('noise', 'cutoff', 'suggested_layer'), nr_wavelet=('noise',), nr_nlm=('sigma',),
+                    nr_edge=('sigma',))
         out = {}
         for path in chain.PATHS:
             for e in chain.enabled(doc, path):

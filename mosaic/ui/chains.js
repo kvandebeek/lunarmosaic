@@ -75,6 +75,9 @@ export function summary(e) {
     case 'highlights': return `${p.strength.toFixed(2)} · knee p${Math.round(p.knee_percentile)}`;
     case 'contrast': return signed(p.strength);
     case 'gaussian_blur': return `σ ${p.sigma.toFixed(1)} px`;
+    case 'nr_wavelet': return `${p.strength.toFixed(1)} × noise · ${p.layers} layer${p.layers === 1 ? '' : 's'}${p.amount < 1 ? ` · amount ${p.amount.toFixed(2)}` : ''}`;
+    case 'nr_nlm': return `${p.strength.toFixed(2)} × noise · patch ${p.patch} · search ${p.search} px`;
+    case 'nr_edge': return `${p.strength.toFixed(1)} × noise · radius ${p.radius} px`;
     case 'deconvolution': return p.psf.kind === 'file' ? `PSF image · ${p.iterations} iterations`
       : `R ${p.psf.airy_radius} · D ${p.psf.diffraction_intensity} · S ${p.psf.seeing_index} · ${p.iterations} iterations`;
     case 'white_balance': return `background ${p.background.mode} · white ${p.white.mode}${p.neutralize_background ? ' · neutralised' : ''}`;
@@ -307,6 +310,8 @@ function readoutLines(e, r) {
     // every estimate behind the decision: phase correlation and optical flow on each textured crop (D16)
     if (r.estimates?.[c]?.length) lines.push(h('p', {class: 'hint estimates', text: `${c.toUpperCase()} measured, phase / flow, px: ${r.estimates[c].map(([a, b], i) => `crop ${i + 1} ${pair(a)} / ${pair(b)}`).join(' · ')}`}));
   }
+  if ((e.type === 'nr_nlm' || e.type === 'nr_edge') && typeof r.sigma === 'number') lines.push(h('p', {class: 'hint', text: `Noise σ ${(r.sigma * 65535).toFixed(0)} ADU (16-bit) in the probe crop, as it arrives here.`}));
+  if (e.type === 'nr_wavelet' && r.noise?.length) lines.push(h('p', {class: 'hint', text: `Noise per layer, ADU (16-bit): ${r.noise.map((v, i) => `L${i + 1} ${(v * 65535).toFixed(0)}`).join(' · ')}.`}));
   if (e.type === 'deconvolution' && r.first_dark_ring_px) lines.push(h('p', {class: 'hint', text: `First dark ring at ${r.first_dark_ring_px.map(v => v.toFixed(2)).join(' / ')} px (R / G / B): the Airy disk radius is not the ring.`}));
   return lines;
 }

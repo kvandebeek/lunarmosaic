@@ -127,6 +127,38 @@ def layer_noise(L, n, kernel="linear", tile=32):
     return [float(np.median(cv2.resize(np.abs(w), sz, interpolation=cv2.INTER_AREA)[flat])) * 1.2533 for w in layers]
 
 
+def pixel_noise(L, tile=32):
+    """Per-pixel noise σ, from layer_noise's finest linear layer: for white noise that layer is the pixel minus its
+    [1 2 1]/4 ⊗ [1 2 1]/4 average, whose σ is √(1 − 2·¼ + Σk²) = √0.640625 = 0.8004 of the pixel's."""
+    return layer_noise(L, 1, "linear", tile)[0] / 0.8004
+
+
+def wavelet_denoise(L, noise, strength, amount, kernel="linear", scale=1.0):
+    """PixInsight MultiscaleLinearTransform-style noise reduction: each layer's coefficients are soft-thresholded at
+    strength × noise[k] (shrunk toward 0 by that much), and `amount` blends the shrunk layer with the original one."""
+    layers, out = atrous(L, len(noise), kernel, scale)
+    for w, sd in zip(layers, noise):
+        shrunk = np.sign(w) * np.maximum(np.abs(w) - strength * sd, 0)
+        out = out + (1 - amount) * w + amount * shrunk
+    return out
+
+
+def guided_denoise(L, r, eps):
+    """Self-guided filter as a smoother: where the local variance is well below eps the box mean replaces the
+    pixel; where it is well above (rims, rilles), the pixel stays."""
+    a, b = guided_self(L.astype(np.float32), r, eps)
+    return a * L + b
+
+
+def nlm_denoise(L, h, patch, search):
+    """OpenCV's non-local means on 16-bit values (NORM_L1, the only norm it takes for uint16); h in [0, 1] units.
+    Measured on a noisy step: h = 0.5 σ leaves 46 % of the noise, 1 σ 9 %, and edges hold up to about 1 σ."""
+    u = np.round(np.clip(L, 0, 1) * 65535).astype(np.uint16)
+    out = cv2.fastNlMeansDenoising(u, h=[float(h) * 65535], templateWindowSize=patch, searchWindowSize=search,
+                                   normType=cv2.NORM_L1)
+    return out.astype(np.float32) / 65535
+
+
 def lunar_weight(hue, floor=0.15, ramp=30.0):
     """1 on the lunar hue bands, falling (cosine) to `floor` over `ramp` degrees outside them."""
     w = np.zeros_like(hue)

@@ -27,6 +27,13 @@ UI = {
         'mode': ('Mode', '', None)}),
     'gaussian_blur': ('Gaussian blur', 'detail', 'on the colour path, colour noise reduction', {
         'sigma': ('Sigma', 'px', 0.1)}),
+    'nr_wavelet': ('Noise reduction · wavelets', 'detail', 'PixInsight MultiscaleLinearTransform: small coefficients shrunk per layer', {
+        'strength': ('Threshold', '× noise', 0.1), 'amount': ('Amount', '', 0.05), 'layers': ('Layers', '', 1),
+        'kernel': ('Kernel', '', None)}),
+    'nr_nlm': ('Noise reduction · non-local means', 'detail', 'averages similar patches; keeps rims and rilles, slow', {
+        'strength': ('Strength', '× noise', 0.05), 'patch': ('Patch', 'px', 2), 'search': ('Search window', 'px', 2)}),
+    'nr_edge': ('Noise reduction · edge-aware', 'detail', 'guided filter: smooths flat areas, holds strong edges', {
+        'strength': ('Strength', '× noise', 0.1), 'radius': ('Radius', 'px', 1)}),
     'deconvolution': ('Deconvolution', 'detail', 'LuckyStackWorker\'s PSF, Wiener-preconditioned Landweber', {
         'psf': ('PSF', '', None), 'iterations': ('Iterations', '', 1), 'dering_strength': ('Dering', '', 0.05),
         'dering_radius': ('Dering radius', 'px', 0.5), 'blend_raw': ('Blend raw', '', 0.05)}),

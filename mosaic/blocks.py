@@ -352,6 +352,82 @@ register(Block('gaussian_blur', PATHS, {'sigma': Param('float', 1.0, 0, 50)},
                _blur_apply, lambda p: math.ceil(4 * p['sigma']) + 1, detail=True))
 
 
+# ---------------------------------------------------------------- noise reduction (detail, luminance chain only)
+# Three styles, each its own block. Each measures the noise of what arrives at it on the full-resolution probe, so
+# its strength is in multiples of that σ. They work on the channel mean and add the change to every channel, so a
+# grey luminance stays grey and the cost is one channel's. A decimated preview (scale < 1) is an approximation.
+
+def _luma(x, fn):
+    y = x.mean(axis=2)
+    return x + (fn(y) - y)[..., None]
+
+
+def _odd_scaled(px, scale, least):
+    return max(least, int(round(px * scale)) // 2 * 2 + 1)
+
+
+def _nr_wavelet_prepare(kind, x, p, ctx):
+    return {'noise': F.layer_noise(x.mean(axis=2), p['layers'], p['kernel'])} if kind == 'probe' else {}
+
+
+def _nr_wavelet_apply(x, p, st, ctx):
+    noise = st.get('noise')
+    if not noise or p['strength'] <= 0 or p['amount'] <= 0:
+        return x
+    return _luma(x, lambda y: F.wavelet_denoise(y, noise, p['strength'], p['amount'], p['kernel'], ctx.scale))
+
+
+register(Block('nr_wavelet', ('luminance',), {
+    'strength': Param('float', 1.5, 0, 10),
+    'amount': Param('float', 1.0, 0, 1),
+    'layers': Param('int', 3, 1, 6),
+    'kernel': Param('choice', 'linear', choices=('linear', 'b3'))},
+    _nr_wavelet_apply, lambda p: F.wavelet_margin(p['layers']), detail=True, prepare=_nr_wavelet_prepare))
+
+
+def _sigma_prepare(kind, x, p, ctx):
+    return {'sigma': F.pixel_noise(x.mean(axis=2))} if kind == 'probe' else {}
+
+
+def _nr_edge_apply(x, p, st, ctx):
+    sigma = st.get('sigma')
+    if not sigma or p['strength'] <= 0:
+        return x
+    r = max(1, int(round(p['radius'] * ctx.scale)))
+    return _luma(x, lambda y: F.guided_denoise(y, r, (p['strength'] * sigma) ** 2))
+
+
+register(Block('nr_edge', ('luminance',), {
+    'strength': Param('float', 2.0, 0, 10),
+    'radius': Param('int', 2, 1, 10)},
+    _nr_edge_apply, lambda p: 2 * p['radius'] + 2, detail=True, prepare=_sigma_prepare))
+
+
+def _nr_nlm_apply(x, p, st, ctx):
+    sigma = st.get('sigma')
+    if not sigma or p['strength'] <= 0:
+        return x
+    patch = _odd_scaled(p['patch'], ctx.scale, 3)
+    search = max(_odd_scaled(p['search'], ctx.scale, 3), patch)
+    return _luma(x, lambda y: F.nlm_denoise(y, p['strength'] * sigma, patch, search))
+
+
+def _nr_nlm_check(p):
+    for name in ('patch', 'search'):
+        if p[name] % 2 == 0:
+            raise ValueError(f'{name} must be an odd number of pixels.')
+    if p['search'] < p['patch']:
+        raise ValueError('search must be at least patch.')
+
+
+register(Block('nr_nlm', ('luminance',), {
+    'strength': Param('float', 0.8, 0, 5),
+    'patch': Param('int', 5, 3, 11),
+    'search': Param('int', 15, 3, 35)},
+    _nr_nlm_apply, lambda p: p['search'] // 2 + p['patch'] // 2 + 1, detail=True, prepare=_sigma_prepare,
+    check=_nr_nlm_check))
+
+
 # ---------------------------------------------------------------- white balance (tone, RGB; D2, D3)
 
 def _reference(name, v):

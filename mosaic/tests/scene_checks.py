@@ -330,7 +330,7 @@ class Routes(unittest.TestCase):
             pid = f.app.project.data['id']
             post = lambda route, **body: json.load(request(route, dict(id=pid, revision=f.app.project.data['revision'], **body)))
             blocks = {b['type']: b for b in get('api/blocks')['blocks']}
-            self.assertEqual(len(blocks), 11)
+            self.assertEqual(len(blocks), 14)
             wave = {x['name']: x for x in blocks['wavelets']['params']}
             self.assertEqual((wave['biases']['min'], wave['biases']['max'], wave['biases']['unit']), (-1, 15, 'PixInsight bias'))
             self.assertIn('luminance', blocks['saturation']['refusals'])          # greyed there, with the reason
