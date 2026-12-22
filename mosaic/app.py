@@ -1465,7 +1465,7 @@ class Application:
                 view = query.get('view', ['composite'])[0]
                 if view not in lrgb.VIEWS:
                     raise ValueError('Unknown view.')
-                matrix, _, _ = scene.geometry(geometry)
+                matrix, (vw, vh), _ = scene.geometry(geometry)
                 transform = np.array([[scale, 0, -x], [0, scale, -y], [0, 0, 1]]) @ matrix
                 rid = query.get('rid', [''])[0]
                 progress = self.start_render_status(rid, 'Detail')
@@ -1475,7 +1475,12 @@ class Application:
                     self.finish_render_status(rid, e)
                     raise
                 self.finish_render_status(rid)
-                h.reply(canvas_png(rgb, info['coverage']), 'image/png')
+                # the stage reaches past the view (the crop, the common rectangle): only view px [0, vw) × [0, vh)
+                # are shown, as on the canvas; view pixel j spans [j - 1/2, j + 1/2)
+                u = (np.arange(w) + x) / scale
+                v = (np.arange(height) + y) / scale
+                inside = ((v >= -.5) & (v < vh - .5))[:, None] & ((u >= -.5) & (u < vw - .5))[None, :]
+                h.reply(canvas_png(rgb, np.where(inside, info['coverage'], 0)), 'image/png')
             elif path == '/api/canvas-estimate':
                 with self.lock:
                     p = self.require(dict(id=query.get('id', [''])[0]))

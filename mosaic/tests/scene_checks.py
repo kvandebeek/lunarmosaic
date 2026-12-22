@@ -385,6 +385,15 @@ class Routes(unittest.TestCase):
             self.assertEqual(f.app.project.data['chain']['previews'], before)
             with request(f'api/render?id={pid}&preview=p01&depth=16') as r:
                 self.assertEqual(r.read(), uncropped)
+            # the detail view shows only the crop: past its edges the workspace stays transparent, though the
+            # mosaic goes on there
+            with request(f'api/viewport?id={pid}&x=-50&y=-40&w=500&h=380&scale=1') as r:
+                image = cv2.imdecode(np.frombuffer(r.read(), np.uint8), cv2.IMREAD_UNCHANGED)
+            self.assertEqual(int(image[:, :48, 3].max()), 0)
+            self.assertEqual(int(image[:38, :, 3].max()), 0)
+            self.assertEqual(int(image[:, 452:, 3].max()), 0)
+            self.assertEqual(int(image[342:, :, 3].max()), 0)
+            self.assertGreater(int(image[45:335, 55:445, 3].min()), 0)
             # a turn moves the crop with its centre, keeping its size, as it moves the previews
             old = scene.geometry(dict(f.app.project.data['geometry'], crop=None))[0]
             centre = np.linalg.inv(old) @ [600, 500, 1]
@@ -398,6 +407,7 @@ class Routes(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError):
                     post('api/geometry', geometry=dict(crop=bad))
             self.assertEqual(f.app.project.data['geometry']['crop'], crop)
+            self.assertEqual(Project.open(f.app.project.folder).data['geometry']['crop'], crop)   # a cropped project opens
             post('api/geometry', geometry=dict(crop=None))
             self.assertNotIn('crop', f.app.project.data['geometry'])
             self.assertNotIn('crop', Project.open(f.app.project.folder).data['geometry'])

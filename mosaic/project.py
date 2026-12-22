@@ -341,8 +341,8 @@ class Project:
         for name in STREAMS:
             if not isinstance(d.get(name), dict) or d[name].get('state') not in BUILD_STATES:
                 raise ValueError(f'The project\'s {name} build state is invalid.')
-        for key, keys in (('geometry', GEOMETRY_KEYS), ('view', VIEW_KEYS)):
-            if not isinstance(d.get(key), dict) or set(d[key]) != set(keys):
+        for key, keys, optional in (('geometry', GEOMETRY_KEYS, {'crop'}), ('view', VIEW_KEYS, set())):
+            if not isinstance(d.get(key), dict) or not set(keys) <= set(d[key]) <= set(keys) | optional:
                 raise ValueError(f'The project\'s {key} is invalid.')
         self.validate_geometry(d['geometry'])
         self.validate_view(d['view'])
