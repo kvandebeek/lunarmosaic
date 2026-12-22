@@ -111,6 +111,12 @@ details.sub summary{margin:8px 0 2px}
 .preview-rect span{position:absolute;bottom:100%;left:-1px;font-size:var(--type-micro);background:var(--accent);color:var(--accent-ink);padding:1px 6px;border-radius:4px 4px 0 0;white-space:nowrap}
 .preview-rect.selected{border-width:2px}
 .drawing-rect{border-style:dashed}
+.preview-rect.outside{opacity:.45;border-style:dotted}
+/* the area selected to keep: everything outside it is dimmed until Crop or Cancel */
+.crop-rect{position:absolute;border:1px dashed var(--accent);box-shadow:0 0 0 100000px rgba(5,8,20,.55)}
+.crop-actions{position:absolute;top:100%;right:-1px;margin-top:6px;display:flex;gap:6px;pointer-events:auto}
+.crop-actions .btn{font-size:var(--type-micro);padding:5px 10px}
+.crop-row{margin-top:8px}
 #preview-tool kbd{margin-left:4px}
 .preview-strip{position:absolute;left:80px;right:calc(var(--editor-w) + 48px);bottom:52px;display:flex;gap:10px;align-items:stretch;overflow-x:auto;padding:8px;background:var(--panel);border:1px solid var(--line);border-radius:12px;z-index:3}
 .preview-item{flex:none;width:150px;margin:0}

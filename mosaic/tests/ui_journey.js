@@ -320,6 +320,30 @@ async function main() {
   check(geo.full.width === lumSize[1] && geo.full.height === lumSize[0], `the turned view is ${geo.full.width} × ${geo.full.height} px`);
   await thumbs(2, after);
 
+  begin('crop to a selected area: the previews stay as they are');
+  const keptPreviews = (await serverChain()).previews, thumbSources = () => js(`J.thumbs().map(i => i.src)`), shownBefore = await thumbSources();
+  await js(`J.click('#crop-select')`);
+  await until(`J.el('#stage').classList.contains('drawing')`, 'the crop selection tool');
+  const m = await js(`(() => { const r = J.el('#mosaic').getBoundingClientRect(); return [r.left, r.top, r.width, r.height]; })()`);
+  await drag(m[0] + m[2] * .2, m[1] + m[3] * .2, m[0] + m[2] * .7, m[1] + m[3] * .7);
+  await until(`J.shown('#overlay .crop-rect')`, 'the selected area');
+  check(await js(`J.state().then(s => !s.project.geometry.crop)`), 'selecting an area does not crop yet');
+  // a real click: the stage pans on pointerdown, and must not swallow the button's
+  const cropButton = await js(`(() => { const b = document.querySelector('.crop-actions .btn.primary').getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; })()`);
+  await drag(cropButton[0], cropButton[1], cropButton[0], cropButton[1]);
+  await until(`J.state().then(s => !!s.project.geometry.crop)`, 'the crop to be saved');
+  const cropped = await js(`J.get('geometry?id=${id}')`);
+  check(cropped.width < geo.full.width && cropped.height < geo.full.height && cropped.full.width === geo.full.width,
+        `the canvas is cropped to ${cropped.width} × ${cropped.height} px`);
+  check(!(await js(`J.shown('#overlay .crop-rect')`)), 'the selection is gone once applied');
+  check(JSON.stringify((await serverChain()).previews) === JSON.stringify(keptPreviews), 'the crop leaves the preview rectangles alone');
+  await idle();
+  check(JSON.stringify(await thumbSources()) === JSON.stringify(shownBefore),
+        'the previews are not rendered again for a crop');
+  await js(`J.click('#crop-clear')`);
+  await until(`J.state().then(s => !s.project.geometry.crop)`, 'the crop to be removed');
+  await idle();
+
   begin('the resolution view names each luminance set');
   const composite = await js(`[J.el('#mosaic').src, J.colourful(J.el('#mosaic'))]`);
   await js(`J.click('[data-view="resolution"]')`);

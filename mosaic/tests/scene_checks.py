@@ -3,6 +3,7 @@
 T-MIGRATE  a schema-3 project with every adjustment changed migrates to its chain and reopens without a save
 T-PREVIEW  a 700 × 500 preview at 23.7° — in process and through /api/render, 16-bit — equals the export there
 T-COVER    an export with common coverage equals the same region of a full-coverage export
+T-CROP     a cropped export equals the crop's region of an uncropped one; a crop leaves the previews alone
 T-STALE    of two clients, the one posting with an old revision gets 409 and the other's edit stands
 T-WORKER   moving a slider during an export neither fails nor changes the export; the newest statistics win
 """
@@ -239,6 +240,35 @@ class Rendering(unittest.TestCase):
         self.assertEqual(crop.shape[:2], (h, w))
         self.assertLessEqual(int(np.abs(full[box[1]:box[1]+h, box[0]:box[0]+w]-crop).max()), 1)
 
+    def test_t_crop_equals_full_export_region_and_intersects_common_coverage(self):
+        scene = self.f.app.get_scene()
+        edits = dict(SHARP, rotation=9.0, mirror=True)
+        crop = [150, 210, 650, 530]
+        _, (w, h), box = scene.geometry(dict(edits, crop=crop))
+        self.assertEqual((tuple(box), w, h), (tuple(crop), 500, 320))
+        full = self.export('crop-full.tif', edits)
+        out = self.f.root/'crop-only.tif'
+        scene.export(out, doc_of(edits), dict(GEO(edits), crop=crop), LAYERS(edits))
+        cropped = tifffile.imread(out).astype(np.int32)
+        self.assertEqual(cropped.shape[:2], (h, w))
+        self.assertLessEqual(int(np.abs(full[crop[1]:crop[3], crop[0]:crop[2]]-cropped).max()), 1)
+        # with common coverage only the part of the crop inside the common rectangle is kept
+        _, _, common = scene.geometry(dict(edits, coverage='common'))
+        wide = [0, 0, common[2]-20, common[3]-20]
+        _, (w, h), box = scene.geometry(dict(edits, coverage='common', crop=wide))
+        self.assertEqual(tuple(box), (common[0], common[1], common[2]-20, common[3]-20))
+        self.assertEqual((w, h), (box[2]-box[0], box[3]-box[1]))
+        with self.assertRaises(ValueError):
+            scene.geometry(dict(edits, crop=[5000, 5000, 5100, 5100]))
+        # a ratio canvas places the crop, not the disk: as small a frame as the crop at that position allows
+        g = dict(GEO(edits), crop=crop)
+        _, (ow, oh), _, (left, top, w, h) = scene.canvas_geometry(g, canvas='square')
+        self.assertEqual((ow, oh, left, top, w, h), (500, 500, 0, 90, 500, 320))
+        _, (ow, oh), _, (left, top, _, _) = scene.canvas_geometry(g, canvas='16:9', position='left')
+        self.assertEqual((ow, oh), (752, 423))                   # the centre at a third needs 3 × 250 px of width
+        self.assertAlmostEqual(left + 250, ow/3, delta=1)
+        self.assertEqual(top, (423-320)//2)
+
     def test_half_scale_export_is_the_reduced_full_export(self):
         edits = dict(SHARP, rotation=23.7)
         full = self.export('scale-full.tif', edits).astype(np.float64)
@@ -344,6 +374,33 @@ class Routes(unittest.TestCase):
             self.assertEqual((moved['w'], moved['h']), (256, 192))
             post('api/geometry', view=dict(rgb_visible=False))
             self.assertEqual(f.app.project.layers, dict(l_visible=True, rgb_visible=False))
+            # T-CROP: the canvas shows the crop; the previews keep their view px and render the uncropped view
+            before = copy.deepcopy(f.app.project.data['chain']['previews'])
+            with request(f'api/render?id={pid}&preview=p01&depth=16') as r:
+                uncropped = r.read()
+            post('api/geometry', geometry=dict(crop=[400, 350, 800, 650]))
+            info = get(f'api/geometry?id={pid}')
+            self.assertEqual((info['box'], info['width'], info['height']), ([400, 350, 800, 650], 400, 300))
+            self.assertGreater(info['full']['width'], 400)
+            self.assertEqual(f.app.project.data['chain']['previews'], before)
+            with request(f'api/render?id={pid}&preview=p01&depth=16') as r:
+                self.assertEqual(r.read(), uncropped)
+            # a turn moves the crop with its centre, keeping its size, as it moves the previews
+            old = scene.geometry(dict(f.app.project.data['geometry'], crop=None))[0]
+            centre = np.linalg.inv(old) @ [600, 500, 1]
+            post('api/geometry', geometry=dict(rotation=-20.0))
+            crop = f.app.project.data['geometry']['crop']
+            new = scene.geometry(dict(f.app.project.data['geometry'], crop=None))[0]
+            np.testing.assert_allclose(new @ centre, [(crop[0]+crop[2])/2, (crop[1]+crop[3])/2, 1], atol=1)
+            self.assertEqual((crop[2]-crop[0], crop[3]-crop[1]), (400, 300))
+            # refused: too small, malformed, or outside the mosaic; the project keeps its crop
+            for bad in ([0, 0, 10, 10], [0, 0, 100], [0.5, 0, 100, 100], [9000, 9000, 9100, 9100]):
+                with self.assertRaises(urllib.error.HTTPError):
+                    post('api/geometry', geometry=dict(crop=bad))
+            self.assertEqual(f.app.project.data['geometry']['crop'], crop)
+            post('api/geometry', geometry=dict(crop=None))
+            self.assertNotIn('crop', f.app.project.data['geometry'])
+            self.assertNotIn('crop', Project.open(f.app.project.folder).data['geometry'])
             post('api/previews', op='update', preview=dict(id='p02', name='Plato'))
             post('api/previews', op='delete', preview=dict(id='p01'))
             self.assertEqual([v['name'] for v in f.app.project.data['chain']['previews']], ['Plato'])

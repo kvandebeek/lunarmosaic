@@ -14,6 +14,7 @@ let canvasEstimate = null;
 let colourStale = false;   // bugs-codex.md CODEX-04: a failed re-placement's previous colour result
 let mainStale = false;     // BUGS.md bug 19: the mosaic/detail view skipped a refresh while a preview covered it
 let histogram = null;
+let cropSelection = null;  // the area drawn to keep, not applied yet: {id, geometry, rect: [x0, y0, x1, y1]} in view px
 // BUGS.md bug 18: every render gets a server-visible id.  The status endpoint reports the real current block
 // and completed render work, while this small client tracker owns the toolbar indicator.
 const renderJobs = new Map();
@@ -639,6 +640,10 @@ function renderWorkspace(p, job, busy) {
   $('#match-explanation').textContent = !m ? 'Build both streams to measure how the colour sits on the luminance.' : m.method === 'both' ? 'Nothing is placed: one mosaic gives both.'
     : `Each colour panel was found on the luminance and fitted with the simplest pose its own tiles support; every fourth tile was held out to measure the fit. ${m.warning || ''}${channelSentence(m.channels)}${checks?.measured ? ` An independent check of ${checks.measured} patches measured a median offset of ${checks.median.toFixed(2)} px, worst ${checks.worst.toFixed(2)} px.` : ''}`;
   $('#coverage').value = p.geometry.coverage; $('#mirror').checked = p.geometry.mirror;
+  const crop = p.geometry.crop;
+  $('#crop-select').disabled = !ls.mosaic; $('#crop-clear').disabled = !crop;
+  $('#crop-info').textContent = crop ? `Cropped to ${(crop[2] - crop[0]).toLocaleString('en-US')} × ${(crop[3] - crop[1]).toLocaleString('en-US')} view px. Exports use the crop; previews keep their place.`
+    : 'Nothing cropped. Select an area to keep, then press Crop.';
   if (document.activeElement !== $('#rotation')) $('#rotation').value = decimalText(Math.round(p.geometry.rotation * 100) / 100);
   const orient = p.orientation;
   $('#orientation-info').textContent = orient ? `${orient.matches} terrain matches · ${orient.rms_px.toFixed(2)} px RMS. ${Math.abs(p.geometry.rotation - orient.rotation) < .001 && p.geometry.mirror === orient.mirror ? 'Lunar north is up.' : 'The view was turned since.'}`
@@ -660,7 +665,8 @@ function renderWorkspace(p, job, busy) {
   if (editor && key !== shownChain && !typing) { shownChain = key; editor.show(doc, analysis, {hasColour: !!m}); }
   renderTemplateInfo();
   // what a preview's pixels depend on: not the revision, which a rename or a build note also moves
-  if (previews && ls.mosaic) previews.render(hash(JSON.stringify([p.chain.protect_space, p.chain.chains, p.geometry,
+  // the crop is left out: a preview renders the uncropped view
+  if (previews && ls.mosaic) previews.render(hash(JSON.stringify([p.chain.protect_space, p.chain.chains, {...p.geometry, crop: undefined},
     ls.mosaic, ls.started || 0, cs.mosaic, cs.revision || 0])));
 }
 
@@ -782,6 +788,49 @@ function positionImage() {
   $('#zoom-label').title = scale < .75 ? 'Approximate below 75 %: draw a preview to judge detail at 1:1.' : '';
   $('#detail').hidden = true; clearTimeout(detailTimer); detailTimer = setTimeout(loadDetail, 180);
   previews?.place();
+  placeCrop();
+}
+
+// ---------------------------------------------------------------- the crop: select an area, then press Crop
+
+// a selection belongs to the project and geometry it was drawn on; any change to either drops it
+const cropCurrent = () => cropSelection && state.project && cropSelection.id === state.project.id
+  && cropSelection.geometry === JSON.stringify(state.project.geometry);
+
+function placeCrop() {
+  $('#overlay .crop-rect')?.remove();
+  if (!cropCurrent() || !geometry) { cropSelection = null; return; }
+  const [x0, y0, x1, y1] = cropSelection.rect, [a, b] = previews.toScreen(x0, y0);
+  // the stage pans on pointerdown and captures the pointer: the buttons keep theirs
+  const actions = h('div', {class: 'crop-actions', onpointerdown: e => e.stopPropagation()},
+    h('button', {class: 'btn primary', type: 'button', onclick: applyCrop}, 'Crop'),
+    h('button', {class: 'btn', type: 'button', onclick: cancelCrop}, 'Cancel'));
+  $('#overlay').append(h('div', {class: 'crop-rect', style: `left:${a}px;top:${b}px;width:${(x1 - x0) * scale}px;height:${(y1 - y0) * scale}px`}, actions));
+}
+
+async function selectCrop() {
+  cancelCrop();
+  const rect = await previews.draw('Drag the area to keep · Esc cancels');
+  if (!rect || !geometry || !state.project) return;
+  // only what the canvas shows can be kept: a crop of a cropped view narrows it, Remove crop widens it again
+  const [bx0, by0, bx1, by1] = geometry.box, [x, y, w, hh] = rect;
+  const keep = [Math.max(x, bx0), Math.max(y, by0), Math.min(x + w, bx1), Math.min(y + hh, by1)];
+  if (keep[2] - keep[0] < 16 || keep[3] - keep[1] < 16) { message('Drag an area at least 16 pixels on each side, on the mosaic.'); return; }
+  cropSelection = {id: state.project.id, geometry: JSON.stringify(state.project.geometry), rect: keep};
+  placeCrop();
+}
+
+function cancelCrop() { cropSelection = null; placeCrop(); }
+
+function applyCrop() {
+  if (!cropCurrent()) { cancelCrop(); return; }
+  const crop = cropSelection.rect;
+  cancelCrop(); turnView({crop});
+}
+
+function turnView(g) {
+  fitted = true; cropSelection = null; placeCrop();
+  mutate('geometry', {geometry: g}).then(() => refreshPreview()).catch(e => { message(e.message); render(); });
 }
 
 async function loadDetail() {
@@ -930,7 +979,9 @@ function wire() {
   $('#match-popover-close').onclick = () => { $('#match-popover').hidden = true; $('#match-chip').setAttribute('aria-expanded', 'false'); $('#match-chip').focus(); };
   $('#show-error-map').onclick = () => { $('[data-view="errors"]').click(); $('#match-popover-close').click(); };
   $$('[data-visible]').forEach(el => { el.onchange = () => mutate('geometry', {view: {[el.dataset.visible]: el.checked}}).then(() => refreshPreview(false)).catch(e => { message(e.message); render(); }); });
-  const turn = g => { fitted = true; mutate('geometry', {geometry: g}).then(() => refreshPreview()).catch(e => { message(e.message); render(); }); };
+  const turn = turnView;
+  $('#crop-select').onclick = () => selectCrop().catch(e => message(e.message));
+  $('#crop-clear').onclick = () => turn({crop: null});
   $('#coverage').onchange = () => turn({coverage: $('#coverage').value});
   $('#rotation').onchange = () => {
     const input = $('#rotation'), value = decimalValue(input.value);
@@ -1073,7 +1124,7 @@ function wire() {
   document.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); chainSave.flush().then(() => message('Project saved locally.')).catch(err => message(err.message)); }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'e') { e.preventDefault(); if (!$('#export-open').disabled) $('#export-open').click(); }
-    if (e.key === 'Escape') { previews?.cancelDraw(); if (!$('#match-popover').hidden) $('#match-popover-close').click(); }
+    if (e.key === 'Escape') { previews?.cancelDraw(); cancelCrop(); if (!$('#match-popover').hidden) $('#match-popover-close').click(); }
     const el = document.activeElement, typing = /INPUT|SELECT|TEXTAREA/.test(el?.tagName || '') || el?.isContentEditable;
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'p' && page === 'edit' && !document.querySelector('dialog[open]')) {
       e.preventDefault(); previews.add().catch(err => message(err.message));
@@ -1111,7 +1162,7 @@ async function exportPreview() {
     const format = options.destination === 'atlas' ? 'tif' : $('#format').value;
     const jpegOK = format !== 'jpg' || (info.width * info.height <= info.jpeg_max_pixels && Math.max(info.width, info.height) <= info.jpeg_max_side);
     const north = state.project.orientation && Math.abs(state.project.geometry.rotation - state.project.orientation.rotation) < .001 && state.project.geometry.mirror === state.project.orientation.mirror;
-    $('#export-summary').textContent = `${info.width.toLocaleString('en-US')} × ${info.height.toLocaleString('en-US')} px · ${info.composition} · ${format === 'jpg' ? '8' : '16'}-bit · ${north ? 'lunar north up' : 'current editable orientation'} · ${info.missing_colour.toFixed(1)} % of the luminance without colour. ${format === 'tif' ? `About ${fileSize(info.raw_bytes)} uncompressed.` : 'The compressed size depends on the image.'} ${info.moon_placed === 'mosaic' ? 'No clear lunar limb was found, so the mosaic itself is placed, not the whole disk. ' : ''}The preview approximates sharpening; judge detail in a preview at 1:1.${jpegOK ? '' : ' Too large for JPEG: choose TIFF or PNG, or a smaller size.'}`;
+    $('#export-summary').textContent = `${info.width.toLocaleString('en-US')} × ${info.height.toLocaleString('en-US')} px${state.project.geometry.crop ? ' · cropped' : ''} · ${info.composition} · ${format === 'jpg' ? '8' : '16'}-bit · ${north ? 'lunar north up' : 'current editable orientation'} · ${info.missing_colour.toFixed(1)} % of the luminance without colour. ${format === 'tif' ? `About ${fileSize(info.raw_bytes)} uncompressed.` : 'The compressed size depends on the image.'} ${info.moon_placed === 'mosaic' ? 'No clear lunar limb was found, so the mosaic itself is placed, not the whole disk. ' : info.moon_placed === 'crop' ? 'The crop is placed in the frame, not the whole disk. ' : ''}The preview approximates sharpening; judge detail in a preview at 1:1.${jpegOK ? '' : ' Too large for JPEG: choose TIFF or PNG, or a smaller size.'}`;
     const staleBlocked = !$('#export-stale-row').hidden && !$('#export-stale-ack').checked;
     if (info.atlas_fits === false) $('#export-summary').textContent += ' This export exceeds the LunarAtlas limits. Choose a smaller size or canvas.';
     $('#export-run').disabled = !jpegOK || staleBlocked || info.atlas_fits === false;

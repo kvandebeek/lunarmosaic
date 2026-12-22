@@ -3,7 +3,7 @@
 Schema 4 (plan §4.6): a list of panel sets, each feeding a stream — any number of luminance sets, built jointly
 into one luminance mosaic on the finest set's grid (phase 5), and the colour: one RGB set, or three mono filter sets
 (R, G, B), each placed panel by panel onto the luminance and combined into one colour image; the build state of each stream;
-geometry (rotation, mirror, coverage) and view (layer visibility) kept apart from the editing chain, which the
+geometry (rotation, mirror, coverage, an optional crop) and view (layer visibility) kept apart from the editing chain, which the
 interface edits block by block (phase 7). A schema-3 project's flat adjustments become its first chain.
 
 Projects of schema 1–3 are migrated once, on opening, and the original file is kept as project.v<N>.json.
@@ -306,6 +306,8 @@ class Project:
             st.update(new_stream())
             self.refresh_state(stream)
         self.data['geometry']['coverage'] = 'full'
+        if name == 'luminance':
+            self.data['geometry'].pop('crop', None)      # it was an area of the luminance canvas
         self.data['view']['l_visible'] = True
 
     def unbuild(self, name):
@@ -456,8 +458,8 @@ class Project:
 
     @staticmethod
     def validate_geometry(g):
-        if not isinstance(g, dict) or set(g) != set(GEOMETRY_KEYS):
-            raise ValueError('Geometry is rotation, mirror and coverage.')
+        if not isinstance(g, dict) or not set(GEOMETRY_KEYS) <= set(g) <= {*GEOMETRY_KEYS, 'crop'}:
+            raise ValueError('Geometry is rotation, mirror, coverage and an optional crop.')
         r = g['rotation']
         if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r) or not -180 <= r <= 180:
             raise ValueError('Rotation must be between -180 and 180 degrees.')
@@ -465,6 +467,13 @@ class Project:
             raise ValueError('Mirror must be on or off.')
         if g['coverage'] not in ('full', 'common'):
             raise ValueError('Choose full or common coverage.')
+        # the area kept, [x0, y0, x1, y1] in px of the oriented full view (the preview rectangles' coordinates);
+        # absent when nothing is cropped
+        crop = g.get('crop')
+        if crop is not None and (not isinstance(crop, list) or len(crop) != 4
+                                 or any(isinstance(v, bool) or not isinstance(v, int) for v in crop)
+                                 or crop[0] < 0 or crop[1] < 0 or crop[2]-crop[0] < 16 or crop[3]-crop[1] < 16):
+            raise ValueError('A crop is x0, y0, x1 and y1 in view pixels, at least 16 pixels on each side.')
 
     @staticmethod
     def validate_view(v):
@@ -475,6 +484,8 @@ class Project:
         g = dict(self.data['geometry'], **g)
         self.validate_geometry(g)
         self.data['geometry'] = {k: g[k] for k in GEOMETRY_KEYS}
+        if g.get('crop') is not None:
+            self.data['geometry']['crop'] = g['crop']
 
     def set_view(self, v):
         v = dict(self.data['view'], **v)

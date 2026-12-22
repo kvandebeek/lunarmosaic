@@ -632,6 +632,8 @@ class Application:
                     self.build_facts(p, name)
                     p.match = None
                     p.data['geometry']['coverage'] = 'full'
+                    if name == 'luminance':
+                        p.data['geometry'].pop('crop', None)    # an area of the previous canvas
                     p.data['view']['l_visible'] = True
                     self.scene = None
                     p.save()
@@ -1042,7 +1044,9 @@ class Application:
             if baseline != (p.data['geometry']['rotation'], p.data['geometry']['mirror']):
                 raise ValueError('Rotation changed during the search. Your newer orientation was kept; run north-up again to apply it.')
             old = dict(p.data['geometry'])
-            p.set_geometry(dict(rotation=result['rotation'], mirror=result['mirror']))
+            new = dict(old, rotation=result['rotation'], mirror=result['mirror'])
+            self.move_crop(old, new)
+            p.set_geometry(new)
             self.move_previews(old, p.data['geometry'])
             p.data['orientation'] = result
             p.save()
@@ -1144,17 +1148,37 @@ class Application:
                                                needs_input='Continue in LunarAtlas')[status]
         return dict(path=str(output), viewer='LunarAtlas', status=status, request=request, message=f'{detail} · {output}')
 
+    def follow_view(self, old, new):
+        """From the old oriented full view to the new one: (matrix, width, height) of the new view, or None when
+        rotation and mirror did not change."""
+        if (old['rotation'], old['mirror']) == (new['rotation'], new['mirror']):
+            return None
+        scene = self.get_scene()
+        A = scene.geometry(dict(old, coverage='full', crop=None))[0]
+        B, (w, h), _ = scene.geometry(dict(new, coverage='full', crop=None))
+        return B @ np.linalg.inv(A), w, h
+
+    def move_crop(self, old, new):
+        """When rotation or mirror change, the crop keeps its size and follows its centre, as previews do."""
+        crop = new.get('crop')
+        moved = crop and self.follow_view(old, new)
+        if not moved:
+            return
+        M, w, h = moved
+        cw, ch = min(crop[2]-crop[0], w), min(crop[3]-crop[1], h)
+        c = M @ [(crop[0]+crop[2]) / 2, (crop[1]+crop[3]) / 2, 1]
+        x = int(np.clip(round(c[0] - cw / 2), 0, w - cw))
+        y = int(np.clip(round(c[1] - ch / 2), 0, h - ch))
+        new['crop'] = [x, y, x + int(cw), y + int(ch)]
+
     def move_previews(self, old, new):
         """When rotation or mirror change, each preview keeps its size and follows its centre (plan §4.2)."""
         p = self.project
         previews = p.data['chain']['previews']
-        if not previews or (old['rotation'], old['mirror']) == (new['rotation'], new['mirror']):
+        moved = previews and self.follow_view(old, new)
+        if not moved:
             return
-        scene = self.get_scene()
-        A = scene.geometry(dict(old, coverage='full'))[0]
-        B = scene.geometry(dict(new, coverage='full'))[0]
-        _, (w, h), _ = scene.geometry(dict(new, coverage='full'))
-        M = B @ np.linalg.inv(A)
+        M, w, h = moved
         for v in previews:
             c = M @ [v['x'] + v['w'] / 2, v['y'] + v['h'] / 2, 1]
             v['x'] = int(np.clip(round(c[0] - v['w'] / 2), 0, max(0, w - v['w'])))
@@ -1399,7 +1423,7 @@ class Application:
                 h.json(dict(width=w, height=height, raw_bytes=w*height*6,
                             missing_colour=info['missing_colour'],
                             # what a ratio canvas places: the fitted lunar disk, or the mosaic when no limb was found
-                            moon_placed=None if lrgb.CANVAS_PRESETS[canvas] == (0, 0) else 'disk' if scene.disk() else 'mosaic',
+                            moon_placed=None if lrgb.CANVAS_PRESETS[canvas] == (0, 0) else 'crop' if geometry.get('crop') else 'disk' if scene.disk() else 'mosaic',
                             jpeg_max_side=lrgb.JPEG_MAX_SIDE, jpeg_max_pixels=lrgb.JPEG_MAX_PIXELS,
                             atlas_fits=None if caps is None else max(w, height) <= caps['max_side'] and w*height <= caps['max_pixels'],
                             composition=layer if layer != 'composite' else 'LRGB' if layers['l_visible'] and layers['rgb_visible'] and scene.match is not None else 'luminance' if layers['l_visible'] else 'colour',
@@ -1425,7 +1449,7 @@ class Application:
                     p = self.require(dict(id=query.get('id', [''])[0]))
                     scene, geometry = self.get_scene(), dict(p.data['geometry'])
                 matrix, (w, height), box = scene.geometry(geometry)
-                full, (fw, fh), _ = scene.geometry(dict(geometry, coverage='full'))
+                full, (fw, fh), _ = scene.geometry(dict(geometry, coverage='full', crop=None))
                 h.json(dict(width=w, height=height, matrix=matrix.tolist(), full=dict(matrix=full.tolist(), width=fw, height=fh),
                             box=list(box), matched=scene.match is not None, missing_colour=scene.missing_colour(geometry),
                             sets=json_safe(scene.set_legend)))
@@ -1478,7 +1502,7 @@ class Application:
                     x, y, w, height = (int(query.get(k, ['0'])[0]) for k in ('x', 'y', 'w', 'h'))
                 if not 1 <= w <= 4096 or not 1 <= height <= 4096 or w*height > 8_000_000:
                     raise ValueError('Invalid render region.')
-                matrix, _, _ = scene.geometry(dict(geometry, coverage='full'))
+                matrix, _, _ = scene.geometry(dict(geometry, coverage='full', crop=None))
                 rid = query.get('rid', [''])[0]
                 progress = self.start_render_status(rid, f'Preview {query.get("preview", ["region"])[0].upper()}')
                 try:
@@ -1687,9 +1711,12 @@ class Application:
                             view = p.data['view']
                             if 'geometry' in o:
                                 geometry = dict(old, **o['geometry'])
+                                if geometry.get('crop') is None:
+                                    geometry.pop('crop', None)       # nothing cropped
                                 p.validate_geometry(geometry)
                                 if p.stream('luminance').get('mosaic'):
-                                    self.get_scene().geometry(geometry)   # a common crop must exist
+                                    self.move_crop(old, geometry)
+                                    self.get_scene().geometry(geometry)   # a common rectangle and the crop must exist
                             if 'view' in o:
                                 view = dict(view, **o['view'])
                                 p.validate_view(view)

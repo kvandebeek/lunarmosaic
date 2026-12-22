@@ -424,9 +424,10 @@ class Scene:
     # ---------------------------------------------------------------- the view (D13)
 
     def geometry(self, geometry, factor=1):
-        """The view matrix (canvas px -> output px), the output size and the common-coverage box. Output pixel j at
-        export scale f covers view pixels [j/f, (j+1)/f): its centre is view pixel (j + 1/2)/f − 1/2, so an export
-        at 1/2 or 1/4 is exactly a reduced full-scale export."""
+        """The view matrix (canvas px -> output px), the output size and the box kept: the common coverage and the
+        user's crop, in px of the oriented full view. Output pixel j at export scale f covers view pixels
+        [j/f, (j+1)/f): its centre is view pixel (j + 1/2)/f − 1/2, so an export at 1/2 or 1/4 is exactly a reduced
+        full-scale export. Pass crop=None for the uncropped view (the preview rectangles')."""
         w, h = self.l.w, self.l.h
         r = cv2.getRotationMatrix2D(((w-1)/2, (h-1)/2), geometry['rotation'], 1)
         if geometry['mirror']:
@@ -458,6 +459,16 @@ class Scene:
             bbox = tuple(int(math.ceil(v/scale)) if i < 2 else int(math.floor(v/scale)) for i, v in enumerate(box))
             m[:2, 2] -= bbox[:2]
             w, h = bbox[2]-bbox[0], bbox[3]-bbox[1]
+        crop = geometry.get('crop')
+        if crop is not None:
+            # the crop is in the same view px as the coverage box; only the part inside it is kept
+            x0, y0 = max(crop[0], bbox[0]), max(crop[1], bbox[1])
+            x1, y1 = min(crop[2], bbox[2]), min(crop[3], bbox[3])
+            if x1-x0 < 1 or y1-y0 < 1:
+                raise ValueError('The crop lies outside the mosaic. Remove the crop or select another area.')
+            m[:2, 2] -= (x0-bbox[0], y0-bbox[1])
+            bbox = (int(x0), int(y0), int(x1), int(y1))
+            w, h = x1-x0, y1-y0
         m = np.array([[factor, 0, -(1-factor)/2], [0, factor, -(1-factor)/2], [0, 0, 1.]]) @ m
         return m, (max(1, round(w*factor)), max(1, round(h*factor))), bbox
 
@@ -513,8 +524,16 @@ class Scene:
             ow, oh, left, top = w, h, 0, 0
         else:
             rw, rh = ratio
-            disk = self.disk()
-            if disk is None:
+            disk = None if geometry.get('crop') else self.disk()
+            if geometry.get('crop'):
+                # A crop is placed itself, not the Moon: its centre goes at the middle (or a third, two thirds) of
+                # the frame, which is as small as that allows.  Edge coordinates: the crop spans [0, w) × [0, h).
+                f = {'left': 1/3, 'centre': .5, 'right': 2/3}[position]
+                units = max(math.ceil(max(w/2/f, w/2/(1-f))/rw - 1e-6), math.ceil(h/rh - 1e-6), 1)
+                ow, oh = rw*units, rh*units
+                left = min(max(round(ow*f-w/2), 0), ow-w)
+                top = (oh-h)//2
+            elif disk is None:
                 units = max(math.ceil(w/rw), math.ceil(h/rh))
                 ow, oh = rw*units, rh*units
                 # A small 10% inset retains deliberate breathing room at the selected side: touching the frame is

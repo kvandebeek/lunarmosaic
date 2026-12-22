@@ -90,10 +90,12 @@ export class Previews {
 
   place() {
     this.layer.querySelectorAll('.preview-rect:not(.drawing-rect)').forEach(el => el.remove());
-    const v = this.view();
+    const v = this.view(), [bx0, by0, bx1, by1] = v.box;
     for (const p of this.list()) {
       const [a, b] = this.toScreen(p.x, p.y);
-      this.layer.append(h('div', {class: `preview-rect${this.open.has(p.id) ? ' selected' : ''}`, dataset: {id: p.id}, title: p.name,
+      // a preview outside the crop (or the common rectangle) still renders: it is only marked
+      const outside = bx1 > bx0 && (p.x >= bx1 || p.y >= by1 || p.x + p.w <= bx0 || p.y + p.h <= by0);
+      this.layer.append(h('div', {class: `preview-rect${this.open.has(p.id) ? ' selected' : ''}${outside ? ' outside' : ''}`, dataset: {id: p.id}, title: outside ? `${p.name} · outside the cropped view` : p.name,
         style: `left:${a}px;top:${b}px;width:${p.w * v.scale}px;height:${p.h * v.scale}px`}, h('span', {text: p.id.toUpperCase()})));
     }
   }

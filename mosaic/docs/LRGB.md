@@ -65,8 +65,13 @@ online service. [DESIGN.md](DESIGN.md) is the design record behind this guide.
 7. **Canvas and orientation.** Coverage is the full luminance canvas (colour gaps stay grey) or the largest
    rectangle covered by both layers. Rotation and mirroring turn both layers together; **Find lunar north** solves
    the orientation from the limb or, for a close-up, from terrain and the panels' capture time, with LunarAtlas's
-   bundled reference maps. The `resolution` view tints each region by the luminance set that supplied it, with a
-   legend of tiers, scales and shares of the disk.
+   bundled reference maps. **Crop**: *Select area* and drag the area to keep on the canvas, then press *Crop* on
+   the selection (Esc or *Cancel* drops it); *Remove crop* shows the whole view again. The crop is kept with the
+   project, follows a turn of the view as the previews do, and applies to the canvas and every export; with common
+   coverage only its part inside the common rectangle is kept. A ratio export canvas places the crop, not the
+   whole disk, at the chosen position. Previews are not cropped or rendered again: one
+   outside the crop is dimmed on the canvas but still renders. The `resolution` view tints each region by the
+   luminance set that supplied it, with a legend of tiers, scales and shares of the disk.
 8. **Export** a 16-bit TIFF or PNG, or an 8-bit JPEG (quality 92), at native, half or quarter size; the combined
    image or one layer on the same canvas. Choose **LunarAtlas** as the destination, or use **Export to LunarAtlas**
    in the toolbar, to send a 16-bit TIFF to the installed LunarAtlas. You can preview the image and pick a size
@@ -97,7 +102,7 @@ until the next edit.
 `project.json` (schema 4) holds the sets (`L`, `RGB`, then `s2`, `s3`… for further luminance sets, and `R`, `G`, `B`
 — colour sets with `filter` — when the colour comes from filters, the `RGB` set then empty; each with its stream,
 name, inputs, optics and any measured scale), the build state of each stream, the colour placement, the
-geometry (rotation, mirror, coverage) and view (layer visibility), the chain (`protect_space`, the chains, the
+geometry (rotation, mirror, coverage, an optional crop) and view (layer visibility), the chain (`protect_space`, the chains, the
 preview rectangles) and the migration notes. Saves are atomic and a process lease keeps a second process out; a
 stale browser revision cannot overwrite newer edits. No credentials are stored.
 
